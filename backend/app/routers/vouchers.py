@@ -17,6 +17,7 @@ def _v2d(v: Voucher, with_entries=True):
         "source": v.source, "carryover_kind": v.carryover_kind,
         "maker": v.maker or "", "reviewer": v.reviewer or "",
         "remark": v.remark, "created_at": v.created_at,
+        "reverse_of_id": v.reverse_of_id,
     }
     if with_entries:
         total_d = total_c = 0.0
@@ -64,6 +65,10 @@ def list_vouchers(period: str = None, year: str = None, from_period: str = None,
     total = query.count()
     rows = query.order_by(Voucher.date.desc(), Voucher.voucher_no.desc()) \
         .offset((page - 1) * size).limit(size).all()
+    # 红字冲销关系（一次查出，避免逐行查询）：原凭证 id → 冲销凭证号
+    rev_rows = db.query(Voucher.reverse_of_id, Voucher.voucher_no).filter(
+        Voucher.reverse_of_id.isnot(None), Voucher.status != "voided").all()
+    reversed_by = {rid: no for rid, no in rev_rows}
     out = []
     for v in rows:
         d = _v2d(v, with_entries=False)
@@ -71,6 +76,8 @@ def list_vouchers(period: str = None, year: str = None, from_period: str = None,
         d["total_debit"] = L.r2(sum(e.debit for e in v.entries))
         d["total_credit"] = L.r2(sum(e.credit for e in v.entries))
         d["first_summary"] = v.entries[0].summary if v.entries else ""
+        d["is_reversed"] = v.id in reversed_by
+        d["reversed_by_no"] = reversed_by.get(v.id, "")
         out.append(d)
     return {"total": total, "page": page, "size": size, "rows": out}
 
@@ -135,7 +142,18 @@ def get_voucher(voucher_id: int, db: Session = Depends(get_db)):
     v = db.query(Voucher).get(voucher_id)
     if not v:
         raise HTTPException(404, "凭证不存在")
-    return _v2d(v)
+    d = _v2d(v)
+    # 红字冲销关系：本凭证被谁冲销 / 本凭证冲销的是谁
+    revs = db.query(Voucher).filter(Voucher.reverse_of_id == v.id) \
+        .order_by(Voucher.id).all()
+    d["reversed_by"] = [{"id": r.id, "voucher_no": r.voucher_no, "date": r.date,
+                         "status": r.status, "total_debit": L.r2(sum(e.debit for e in r.entries))}
+                        for r in revs]
+    d["is_reversed"] = any(r.status != "voided" for r in revs)
+    origin = db.query(Voucher).get(v.reverse_of_id) if v.reverse_of_id else None
+    d["reverse_of"] = ({"id": origin.id, "voucher_no": origin.voucher_no,
+                        "date": origin.date, "status": origin.status} if origin else None)
+    return d
 
 
 @router.put("/{voucher_id}")
@@ -145,6 +163,10 @@ def update_voucher(voucher_id: int, body: dict, db: Session = Depends(get_db)):
         raise HTTPException(404, "凭证不存在")
     if v.status == "voided":
         raise HTTPException(400, "已作废凭证不能修改")
+    rev = V.active_reversal(db, v.id)
+    if rev:
+        raise HTTPException(400, f"该凭证已被 {rev.voucher_no} 红字冲销，不能再修改"
+                                "（如需重做请先作废冲销凭证）")
     if V.is_period_closed(db, v.period):
         raise HTTPException(400, f"期间 {v.period} 已结账，不能修改凭证")
     try:
@@ -183,6 +205,11 @@ def void_voucher(voucher_id: int, db: Session = Depends(get_db)):
     if V.is_period_closed(db, v.period):
         raise HTTPException(400, f"期间 {v.period} 已结账，不能作废凭证")
     new_status = "voided" if v.status != "voided" else "posted"
+    if new_status == "voided":
+        rev = V.active_reversal(db, v.id)
+        if rev:
+            raise HTTPException(400, f"该凭证已被 {rev.voucher_no} 红字冲销，"
+                                    "请先作废【冲销凭证】，再作废本凭证")
     v.status = new_status
     for rec in db.query(CarryoverRecord).filter(CarryoverRecord.voucher_id == voucher_id).all():
         rec.status = "reversed" if new_status == "voided" else "active"
@@ -211,6 +238,26 @@ def copy_voucher(voucher_id: int, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
+@router.post("/{voucher_id}/reverse")
+def reverse_voucher(voucher_id: int, body: dict = None, db: Session = Depends(get_db)):
+    """红字冲销：生成红字（负数）凭证冲减原凭证，原凭证保留不动
+
+    body 可选 {"date": "YYYY-MM-DD"} 指定冲销凭证日期（默认与原凭证同日）
+    """
+    v = db.query(Voucher).get(voucher_id)
+    if not v:
+        raise HTTPException(404, "凭证不存在")
+    try:
+        nv = V.reverse_voucher(db, v, date=(body or {}).get("date"),
+                               vtype=(body or {}).get("vtype"))
+        db.commit()
+        db.refresh(nv)
+        return _v2d(nv)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(400, str(e))
+
+
 @router.delete("/{voucher_id}")
 def delete_voucher(voucher_id: int, db: Session = Depends(get_db)):
     """删除凭证（不可恢复）；结转生成的凭证同时删除其结转记录"""
@@ -223,6 +270,9 @@ def delete_voucher(voucher_id: int, db: Session = Depends(get_db)):
     no = v.voucher_no
     removed = db.query(CarryoverRecord).filter(
         CarryoverRecord.voucher_id == voucher_id).delete(synchronize_session=False)
+    # 其红字冲销凭证保留，但解除对已删除凭证的引用，避免悬空外键
+    db.query(Voucher).filter(Voucher.reverse_of_id == voucher_id) \
+        .update({"reverse_of_id": None}, synchronize_session=False)
     db.delete(v)
     db.commit()
     return {"ok": True, "voucher_no": no, "carryover_records_removed": removed}

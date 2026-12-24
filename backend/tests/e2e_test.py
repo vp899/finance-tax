@@ -319,6 +319,39 @@ except urllib.error.HTTPError as e:
 st, bs3 = api("GET", "/api/reports/balance-sheet?period=2026-09")
 eq("恢复后报表一致", (st, bs3["balanced"]), (200, True))
 
+print("== 14. 红字冲销 ==")
+# 独立月份（2026-04）做冲销，冲销与原凭证净额为 0，不影响其它章节的金额断言
+st, rv0 = api("POST", "/api/vouchers", {
+    "date": "2026-04-10", "entries": [
+        {"account_id": acc_id["560204"], "summary": "红冲测试办公费", "debit": 1200},
+        {"account_id": acc_id["1002"], "summary": "红冲测试办公费", "credit": 1200}]})
+eq("红冲测试凭证创建", (st, rv0.get("total_debit")), (200, 1200.0))
+st, rv1 = api("POST", f"/api/vouchers/{rv0['id']}/reverse")
+check("红字冲销生成红字凭证", st == 200 and rv1["total_debit"] == -1200
+      and rv1["total_credit"] == -1200 and rv1["reverse_of_id"] == rv0["id"],
+      f"st={st} {rv1 if st != 200 else ''}")
+check("红字摘要带冲销前缀", all(e["summary"].startswith("冲销：") for e in rv1["entries"]),
+      str(rv1["entries"])[:200])
+st, rv0d = api("GET", f"/api/vouchers/{rv0['id']}")
+check("原凭证保留且标记已冲销",
+      st == 200 and rv0d["status"] == "posted" and rv0d["total_debit"] == 1200
+      and rv0d["is_reversed"] and rv0d["reversed_by"][0]["id"] == rv1["id"],
+      str(rv0d)[:200])
+st, dup = api("POST", f"/api/vouchers/{rv0['id']}/reverse")
+check("重复冲销被拒绝", st == 400, f"st={st} {dup}")
+st, tb4 = api("GET", "/api/books/trial-balance?period=2026-04")
+eq("冲销后试算平衡", tb4["balanced"], True)
+st, gl4 = api("GET", "/api/books/general-ledger?period=2026-04")
+glm = {r["code"]: r for r in gl4["rows"]}
+check("冲销后科目本期发生额为 0",
+      glm["560204"]["period_debit"] == 0 and glm["1002"]["period_credit"] == 0,
+      f"{glm['560204']['period_debit']} {glm['1002']['period_credit']}")
+st, inc4 = api("GET", "/api/reports/income?period=2026-04&mode=month")
+im4 = {r["name"].strip(): r for r in inc4["rows"]}
+eq("冲销后管理费用为 0", im4["管理费用"]["current"], 0.0)
+st, vd = api("POST", f"/api/vouchers/{rv0['id']}/void")
+check("已冲销凭证不能作废", st == 400, f"st={st} {vd}")
+
 print("\n" + "=" * 50)
 print(f"通过 {PASS} 项，失败 {FAIL} 项")
 if failures:

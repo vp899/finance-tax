@@ -104,6 +104,7 @@ function VoucherList() {
   const [page, setPage] = useState(1);
   const [data, setData] = useState({ rows: [], total: 0 });
   const [error, setError] = useState("");
+  const [info, setInfo] = useState("");
   const [editor, setEditor] = useState(null); // null | {} | voucher
   const [view, setView] = useState(null);
 
@@ -143,6 +144,33 @@ function VoucherList() {
     }
   };
 
+  /* 红字冲销：生成一张红字（负数）凭证冲减原凭证，原凭证保留不动 */
+  const reverseVoucher = async (v, closeView = false) => {
+    if (
+      !confirm(
+        `确认对凭证 ${v.voucher_no} 执行红字冲销？\n` +
+          `将生成一张红字（负数）凭证冲减原凭证，原凭证保留不动。`
+      )
+    )
+      return;
+    setError("");
+    setInfo("");
+    try {
+      const r = await apiPost(`/api/vouchers/${v.id}/reverse`);
+      if (closeView) {
+        // 详情弹窗内冲销：切到新生成的冲销凭证，便于核对
+        const d = await apiGet(`/api/vouchers/${r.id}`);
+        setView(d);
+        setInfo(`已生成红字冲销凭证 ${r.voucher_no}`);
+      } else {
+        setInfo(`已生成红字冲销凭证 ${r.voucher_no}`);
+      }
+      load();
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
   const deleteVoucher = async (v) => {
     if (!confirm(`确认删除凭证 ${v.voucher_no}？删除后不可恢复（建议优先使用【作废】保留痕迹）。`)) return;
     try {
@@ -159,6 +187,7 @@ function VoucherList() {
   return (
     <div className="space-y-4">
       {error && <Alert onClose={() => setError("")}>{error}</Alert>}
+      {info && <Alert type="success" onClose={() => setInfo("")}>{info}</Alert>}
       <div className="card">
         <div className="flex flex-wrap items-center gap-3 p-4 border-b border-slate-200">
           <PeriodRange value={range} onChange={(v) => { setRange(v); setPage(1); }} />
@@ -225,7 +254,15 @@ function VoucherList() {
                   <td className="td-num"><Amt v={v.total_debit} /></td>
                   <td className="td-num"><Amt v={v.total_credit} /></td>
                   <td className="td">
-                    <Badge color={STATUS[v.status]?.color}>{STATUS[v.status]?.label}</Badge>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Badge color={STATUS[v.status]?.color}>{STATUS[v.status]?.label}</Badge>
+                      {v.is_reversed && (
+                        <span title={v.reversed_by_no ? `已被 ${v.reversed_by_no} 红字冲销` : "已红字冲销"}>
+                          <Badge color="amber">已红冲</Badge>
+                        </span>
+                      )}
+                      {v.reverse_of_id && <Badge color="blue">红冲凭证</Badge>}
+                    </div>
                   </td>
                   <td className="td text-xs text-slate-400">
                     {v.source === "carryover" ? "结转生成" : v.source === "import" ? "Excel 导入" : "手工录入"}
@@ -238,6 +275,24 @@ function VoucherList() {
                     <button className="text-slate-500 text-xs hover:underline mr-2"
                       onClick={() => copyVoucher(v)}>
                       复制
+                    </button>
+                    <button
+                      className={`text-xs hover:underline mr-2 ${
+                        v.status === "posted" && !v.is_reversed
+                          ? "text-amber-600"
+                          : "text-slate-300 cursor-not-allowed"
+                      }`}
+                      disabled={v.status !== "posted" || v.is_reversed}
+                      title={
+                        v.is_reversed
+                          ? `已被 ${v.reversed_by_no || "冲销凭证"} 红字冲销`
+                          : v.status !== "posted"
+                          ? "仅已记账凭证可红字冲销"
+                          : "生成红字（负数）凭证冲减本凭证，原凭证保留"
+                      }
+                      onClick={() => reverseVoucher(v)}
+                    >
+                      红字冲销
                     </button>
                     <button
                       className={`text-xs hover:underline ${v.status === "voided" ? "text-emerald-600" : "text-rose-600"}`}
@@ -298,7 +353,7 @@ function VoucherList() {
       <Modal open={!!view} wide title={view ? `凭证 ${view.voucher_no}` : ""} onClose={() => setView(null)}>
         {view && (
           <div className="space-y-3">
-            <div className="flex gap-6 text-sm text-slate-600">
+            <div className="flex flex-wrap gap-6 text-sm text-slate-600">
               <span>日期：{view.date}</span>
               <span>类型：{view.vtype}</span>
               <span>
@@ -306,6 +361,37 @@ function VoucherList() {
               </span>
               {view.remark && <span>备注：{view.remark}</span>}
             </div>
+            {(view.reverse_of || view.reversed_by?.length > 0) && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 space-y-1">
+                {view.reverse_of && (
+                  <div>
+                    本凭证为红字冲销凭证，冲销的是{" "}
+                    <button
+                      className="font-medium underline"
+                      onClick={() => apiGet(`/api/vouchers/${view.reverse_of.id}`).then(setView)}
+                    >
+                      {view.reverse_of.voucher_no}
+                    </button>
+                    （{view.reverse_of.date}）
+                  </div>
+                )}
+                {view.reversed_by?.length > 0 && (
+                  <div>
+                    已被红字冲销：
+                    {view.reversed_by.map((r) => (
+                      <button
+                        key={r.id}
+                        className={`ml-1 underline ${r.status === "voided" ? "text-slate-400" : "font-medium"}`}
+                        onClick={() => apiGet(`/api/vouchers/${r.id}`).then(setView)}
+                      >
+                        {r.voucher_no}
+                        {r.status === "voided" ? "（已作废）" : ""}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <table className="w-full">
               <thead>
                 <tr>
@@ -344,6 +430,22 @@ function VoucherList() {
                 </tr>
               </tbody>
             </table>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-xs text-slate-400">
+                红字冲销会生成一张负数凭证冲减本凭证，本凭证保留原样
+              </span>
+              <div className="flex gap-2">
+                <button className="btn-ghost" onClick={() => setView(null)}>关闭</button>
+                <button
+                  className="btn-primary"
+                  disabled={view.status !== "posted" || view.is_reversed}
+                  title={view.is_reversed ? "该凭证已被红字冲销" : ""}
+                  onClick={() => reverseVoucher(view, true)}
+                >
+                  红字冲销
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </Modal>

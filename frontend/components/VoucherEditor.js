@@ -179,7 +179,13 @@ const emptyLine = () => ({
   credit: "",
   quantity: "",
   unit: "",
+  autoDebit: false,   // 借方金额由上一行贷方自动带出
+  autoCredit: false,  // 贷方金额由上一行借方自动带出
 });
+
+/** 金额输入过滤：只留数字、小数点和开头负号（红字） */
+const cleanAmt = (raw) =>
+  String(raw).replace(/[^\d.-]/g, "").replace(/(?!^)-/g, "");
 
 /* 凭证编辑器（新增/编辑） */
 export default function VoucherEditor({ voucher, onSaved, onCancel }) {
@@ -211,9 +217,55 @@ export default function VoucherEditor({ voucher, onSaved, onCancel }) {
   const setLine = (key, patch) =>
     setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...patch } : l)));
 
+  /* 复制上一条摘要：两条两条的凭证摘要通常相同，一键同上即可 */
+  const copyPrevSummary = (idx) =>
+    setLines((ls) =>
+      ls.map((l, i) => (i === idx ? { ...l, summary: ls[idx - 1]?.summary ?? "" } : l))
+    );
+
+  /* 新增分录：摘要默认沿用上一条（两条一组录入的常态，可直接改） */
+  const addLine = () =>
+    setLines((ls) => {
+      const last = ls[ls.length - 1];
+      return [...ls, { ...emptyLine(), summary: last?.summary ?? "" }];
+    });
+
+  /* 金额录入：同一行借贷互斥；并把同额预填到下一行的另一个方向
+     （录借方 → 下一行贷方；录贷方 → 下一行借方），省掉重复输入 */
+  const applyAmount = (key, side, raw) => {
+    const value = cleanAmt(raw);
+    setLines((ls) => {
+      const idx = ls.findIndex((x) => x.key === key);
+      if (idx < 0) return ls;
+      const prevVal = ls[idx][side];
+      const other = side === "debit" ? "credit" : "debit";
+      const autoFlag = side === "debit" ? "autoCredit" : "autoDebit";
+      const ownFlag = side === "debit" ? "autoDebit" : "autoCredit";
+      return ls.map((x, i) => {
+        if (i === idx) {
+          const next = { ...x, [side]: value, [ownFlag]: false };
+          if (value) next[other] = "";
+          return next;
+        }
+        if (i !== idx + 1) return x;
+        // 下一行为空（借贷都未填）时自动带出同额
+        if (value && !x.debit && !x.credit) {
+          return { ...x, [other]: value, [autoFlag]: true };
+        }
+        // 上一行金额被清空/改空时，撤销之前自动带出的金额
+        if (!value && x[autoFlag] && x[other] === prevVal) {
+          return { ...x, [other]: "", [autoFlag]: false };
+        }
+        return x;
+      });
+    });
+  };
+
   const totalD = lines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
   const totalC = lines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
-  const balanced = Math.abs(totalD - totalC) < 0.005 && totalD > 0;
+  // 借贷相等即平衡；红字（负数）凭证同样适用（合计不为 0 即视为已录入）
+  const balanced =
+    Math.abs(totalD - totalC) < 0.005 && (Math.abs(totalD) > 0.005 || Math.abs(totalC) > 0.005);
 
   const save = async () => {
     setError("");
@@ -304,7 +356,26 @@ export default function VoucherEditor({ voucher, onSaved, onCancel }) {
               <tr key={l.key} className="hover:bg-slate-50/60">
                 <td className="td text-slate-400 text-xs">{i + 1}</td>
                 <td className="td p-1">
-                  <SummaryInput value={l.summary} onChange={(v) => setLine(l.key, { summary: v })} />
+                  <div className="flex items-center gap-1">
+                    <div className="min-w-0 flex-1">
+                      <SummaryInput
+                        value={l.summary}
+                        onChange={(v) => setLine(l.key, { summary: v })}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      title={i === 0 ? "第一行没有上一条摘要" : "复制上一条摘要"}
+                      disabled={i === 0}
+                      onClick={() => copyPrevSummary(i)}
+                      className="shrink-0 rounded border border-slate-200 px-1.5 py-1 text-xs text-slate-500
+                        hover:border-brand-300 hover:text-brand-600
+                        disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-slate-200
+                        disabled:hover:text-slate-500"
+                    >
+                      同上
+                    </button>
+                  </div>
                 </td>
                 <td className="td p-1">
                   <AccountCombobox
@@ -318,9 +389,9 @@ export default function VoucherEditor({ voucher, onSaved, onCancel }) {
                     value={l.debit}
                     placeholder="0.00"
                     onFocus={(e) => e.target.select()}
-                    onChange={(e) => {
-                      const v = e.target.value.replace(/[^\d.-]/g, "").replace(/(?!^)-/g, "");
-                      setLine(l.key, { debit: v, credit: v ? "" : l.credit });
+                    onChange={(e) => applyAmount(l.key, "debit", e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && i === lines.length - 1) addLine();
                     }}
                   />
                 </td>
@@ -330,14 +401,9 @@ export default function VoucherEditor({ voucher, onSaved, onCancel }) {
                     value={l.credit}
                     placeholder="0.00"
                     onFocus={(e) => e.target.select()}
-                    onChange={(e) => {
-                      const v = e.target.value.replace(/[^\d.-]/g, "").replace(/(?!^)-/g, "");
-                      setLine(l.key, { credit: v, debit: v ? "" : l.debit });
-                    }}
+                    onChange={(e) => applyAmount(l.key, "credit", e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && i === lines.length - 1) {
-                        setLines((ls) => [...ls, emptyLine()]);
-                      }
+                      if (e.key === "Enter" && i === lines.length - 1) addLine();
                     }}
                   />
                 </td>
@@ -372,10 +438,13 @@ export default function VoucherEditor({ voucher, onSaved, onCancel }) {
               <td className="td" colSpan={3}>
                 <button
                   className="btn-ghost btn-sm"
-                  onClick={() => setLines((ls) => [...ls, emptyLine()])}
+                  onClick={addLine}
                 >
                   ＋ 添加分录
                 </button>
+                <span className="ml-3 text-xs text-slate-400">
+                  录入借方金额后自动在下一行贷方预填同额（反之亦然）；摘要可点【同上】复制上一条
+                </span>
               </td>
               <td className="td-num font-semibold"><Amt v={totalD} /></td>
               <td className="td-num font-semibold"><Amt v={totalC} /></td>

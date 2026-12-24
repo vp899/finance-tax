@@ -145,11 +145,12 @@ def _decimal_places(value: float) -> int:
 
 
 def validate_entries(db: Session, entries_data: list, require_balance: bool = True,
-                     allow_nonleaf: bool = False):
+                     allow_nonleaf: bool = False, allow_disabled: bool = False):
     """校验分录合法性，返回 (account_map, 错误列表)；require_balance=False 时允许借贷不平（草稿）
 
     allow_nonleaf：仅用于历史数据导入（如明细账导入），允许直接记到非末级科目，
     试算平衡与账簿对这类历史数据有兑底口径。
+    allow_disabled：仅用于红字冲销，停用科目的历史凭证也要能被红字冲减掉。
 
     金额允许为负：红字（负数）金额原样保留（红字展示），如其它平台的负数利息收入；
     同一行借方与贷方不能同时有值。
@@ -170,7 +171,7 @@ def validate_entries(db: Session, entries_data: list, require_balance: bool = Tr
             continue
         if not acc.is_leaf and not allow_nonleaf:
             errors.append(f"第{i}行：科目 {acc.code} {acc.name} 不是末级科目，不能记账")
-        if acc.is_disabled:
+        if acc.is_disabled and not allow_disabled:
             errors.append(f"第{i}行：科目 {acc.code} {acc.name} 已停用，不能记账")
         d_raw = float(e.get("debit", 0) or 0)
         c_raw = float(e.get("credit", 0) or 0)
@@ -224,14 +225,17 @@ def create_voucher(db: Session, *, date: str, vtype: str = "记", entries: list,
                    carryover_kind: str = None, remark: str = "",
                    voucher_no: str = None, source_no: str = None,
                    attachment_count: int = 0, maker: str = "", reviewer: str = "",
-                   require_balance: bool = True, allow_nonleaf: bool = False) -> Voucher:
+                   require_balance: bool = True, allow_nonleaf: bool = False,
+                   reverse_of_id: int = None,
+                   allow_disabled: bool = False) -> Voucher:
     period = date[:7]
     if not L.valid_period(period):
         raise ValueError(f"日期无效：{date}")
     if is_period_closed(db, period):
         raise ValueError(f"会计期间 {period} 已结账，不能新增凭证")
     amap, errors = validate_entries(db, entries, require_balance=require_balance,
-                                    allow_nonleaf=allow_nonleaf)
+                                    allow_nonleaf=allow_nonleaf,
+                                    allow_disabled=allow_disabled)
     if errors:
         raise ValueError("；".join(errors))
     entries = auto_cashflow(db, entries, amap)
@@ -245,6 +249,7 @@ def create_voucher(db: Session, *, date: str, vtype: str = "记", entries: list,
         maker=(maker or "")[:50], reviewer=(reviewer or "")[:50],
         created_at=now_str(), posted_at=now_str() if status == "posted" else "",
         remark=remark[:200],
+        reverse_of_id=reverse_of_id,
     )
     db.add(v)
     db.flush()
@@ -252,3 +257,113 @@ def create_voucher(db: Session, *, date: str, vtype: str = "记", entries: list,
                   qty_dp=int(L.get_setting(db, "decimal_qty", "2") or 2),
                   rate_dp=int(L.get_setting(db, "decimal_rate", "6") or 6))
     return v
+
+
+# ---------------- 红字冲销（负数冲减，原凭证保留） ----------------
+
+RED_SUMMARY_PREFIX = "冲销："
+
+
+def _neg(x) -> float:
+    """取负数（红字）；避免出现 -0.0，保证前端不显示“-0.00”"""
+    v = L.r2(-(x or 0))
+    return 0.0 if v == 0 else v
+
+
+def _neg_qty(x, dp: int = 2) -> float:
+    v = round(-(x or 0), dp)
+    return 0.0 if v == 0 else v
+
+
+def reversal_entries(db: Session, voucher: Voucher) -> list:
+    """由原凭证生成红字冲销分录数据。
+
+    规则（红字冲销的会计口径）：
+    - 科目不变、借贷方向不变，金额取负（红字），因此原凭证 + 冲销凭证 = 净发生额为 0；
+    - 摘要统一加“冲销：”前缀，便于账簿/序时账追溯；
+    - 数量、外币金额同步取负；单价（与原数量配套）保持原值，金额=单价×数量仍为负；
+    - 现金流量项目沿用原分录，现金流量表按带符号金额自动净额出表。
+    """
+    qty_dp = int(L.get_setting(db, "decimal_qty", "2") or 2)
+    out = []
+    for e in voucher.entries:
+        d, c = L.r2(e.debit or 0), L.r2(e.credit or 0)
+        if d == 0 and c == 0:
+            continue  # 零金额行不参与冲销
+        base = (e.summary or "").strip() or voucher.voucher_no
+        if base.startswith(RED_SUMMARY_PREFIX):
+            summary = base  # 已经是冲销摘要，避免“冲销：冲销：…”
+        else:
+            summary = f"{RED_SUMMARY_PREFIX}{base}"
+        out.append({
+            "account_id": e.account_id,
+            "summary": summary[:200],
+            "debit": _neg(d),
+            "credit": _neg(c),
+            "currency": e.currency or "CNY",
+            "exchange_rate": e.exchange_rate or 1,
+            "quantity": _neg_qty(e.quantity, qty_dp),
+            "unit": e.unit or "",
+            "cashflow_code": e.cashflow_code or "",
+            "spec": e.spec or "",
+            "price": L.r2(e.price or 0),
+            "orig_amount": _neg(e.orig_amount or 0),
+            "aux_json": e.aux_json or "",
+        })
+    return out
+
+
+def active_reversal(db: Session, voucher_id: int):
+    """该凭证当前有效的红字冲销凭证（已作废/删除的不算）"""
+    return db.query(Voucher).filter(
+        Voucher.reverse_of_id == voucher_id, Voucher.status != "voided"
+    ).order_by(Voucher.id).first()
+
+
+def reverse_voucher(db: Session, voucher: Voucher, date: str = None,
+                    vtype: str = None) -> Voucher:
+    """红字冲销：生成一张红字（负数）凭证冲减原凭证，原凭证保持原状便于追溯。
+
+    date 可指定冲销凭证的日期（默认与原凭证同日，可放在当前未结账期间）。
+    """
+    if voucher.status == "voided":
+        raise ValueError(f"凭证 {voucher.voucher_no} 已作废，无需红字冲销")
+    if voucher.status != "posted":
+        raise ValueError("只有已记账凭证才能红字冲销（草稿凭证直接修改或删除）")
+    if is_period_closed(db, voucher.period):
+        raise ValueError(f"会计期间 {voucher.period} 已结账，请先反结账再红字冲销")
+    existing = active_reversal(db, voucher.id)
+    if existing:
+        raise ValueError(f"该凭证已由 {existing.voucher_no} 红字冲销，不能重复冲销")
+
+    date = (date or voucher.date or "").strip()
+    period = date[:7]
+    if not L.valid_period(period):
+        raise ValueError(f"日期无效：{date}")
+    if is_period_closed(db, period):
+        raise ValueError(f"会计期间 {period} 已结账，不能在该期间生成冲销凭证")
+
+    entries = reversal_entries(db, voucher)
+    if not entries:
+        raise ValueError(f"凭证 {voucher.voucher_no} 没有可冲销的金额")
+
+    nv = create_voucher(
+        db, date=date, vtype=vtype or voucher.vtype, entries=entries,
+        status="posted", source="manual",
+        remark=f"红字冲销 {voucher.voucher_no}",
+        reverse_of_id=voucher.id,
+        # 历史导入凭证可能直接记在非末级科目上，冲销按其原样一对一生成；
+        # 已停用科目的历史凭证同样要能被红字冲减掉
+        allow_nonleaf=True, allow_disabled=True,
+    )
+
+    # 被冲销的是结转生成的凭证时，同步结转记录状态，避免“反结转”重复冲销
+    from ..models import CarryoverRecord
+    for rec in db.query(CarryoverRecord).filter(
+            CarryoverRecord.voucher_id == voucher.id,
+            CarryoverRecord.status == "active").all():
+        rec.status = "reversed"
+        note = (rec.note or "").strip()
+        rec.note = (f"{note}（红字冲销 {nv.voucher_no}）" if note
+                    else f"红字冲销 {nv.voucher_no}")[:200]
+    return nv

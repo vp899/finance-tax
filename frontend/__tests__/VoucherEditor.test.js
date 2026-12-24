@@ -86,10 +86,17 @@ describe("VoucherEditor 凭证编辑", () => {
     expect(screen.getByText("等待录入…")).toBeInTheDocument();
   });
 
-  test("录入金额后提示借贷不平衡", () => {
+  test("录入借方后下一行贷方自动带出，金额不等时提示不平衡", () => {
     render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
-    fireEvent.change(screen.getAllByPlaceholderText("0.00")[0], { target: { value: "100" } });
+    const [d1, , , c2] = screen.getAllByPlaceholderText("0.00");
+    // 录入借方 100 → 下一行贷方自动预填 100，立即平衡
+    fireEvent.change(d1, { target: { value: "100" } });
+    expect(c2.value).toBe("100");
+    expect(screen.getByText("✓ 借贷平衡")).toBeInTheDocument();
+    // 手工改小下一行贷方 → 提示不平衡并给出差额
+    fireEvent.change(c2, { target: { value: "60" } });
     expect(screen.getByText(/借贷不平衡/)).toBeInTheDocument();
+    expect(screen.getByText(/差额 40.00/)).toBeInTheDocument();
   });
 
   test("借贷相等时提示平衡", () => {
@@ -144,7 +151,9 @@ describe("VoucherEditor 凭证编辑", () => {
 
   test("不平衡时保存按钮禁用", () => {
     render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
-    fireEvent.change(screen.getAllByPlaceholderText("0.00")[0], { target: { value: "10" } });
+    const [d1, , , c2] = screen.getAllByPlaceholderText("0.00");
+    fireEvent.change(d1, { target: { value: "10" } });
+    fireEvent.change(c2, { target: { value: "9" } });
     expect(screen.getByText("保存凭证")).toBeDisabled();
   });
 
@@ -228,5 +237,88 @@ describe("VoucherEditor 凭证编辑", () => {
     fireEvent.focus(screen.getAllByPlaceholderText("摘要")[0]);
     await waitFor(() => expect(screen.getByText("销售商品")).toBeInTheDocument());
     expect(screen.getByText("支付办公费")).toBeInTheDocument();
+  });
+});
+
+describe("VoucherEditor 录入效率优化（摘要同上 / 金额自动带出）", () => {
+  test("【同上】一键复制上一条摘要", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    const summaries = screen.getAllByPlaceholderText("摘要");
+    fireEvent.change(summaries[0], { target: { value: "采购办公用品" } });
+    const sameBtns = screen.getAllByText("同上");
+    expect(sameBtns).toHaveLength(2);
+    fireEvent.click(sameBtns[1]);
+    expect(screen.getAllByPlaceholderText("摘要")[1].value).toBe("采购办公用品");
+  });
+
+  test("第一行的【同上】不可用（没有上一条）", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    expect(screen.getAllByText("同上")[0]).toBeDisabled();
+    expect(screen.getAllByText("同上")[1]).toBeEnabled();
+  });
+
+  test("输入借方金额后下一行贷方自动预填同额", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    const [d1, c1, d2, c2] = screen.getAllByPlaceholderText("0.00");
+    fireEvent.change(d1, { target: { value: "1234.56" } });
+    expect(c2.value).toBe("1234.56");
+    expect(c1.value).toBe("");
+    expect(d2.value).toBe("");
+    expect(screen.getByText("✓ 借贷平衡")).toBeInTheDocument();
+  });
+
+  test("输入贷方金额后下一行借方自动预填同额", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    const [, c1, d2] = screen.getAllByPlaceholderText("0.00");
+    fireEvent.change(c1, { target: { value: "800" } });
+    expect(d2.value).toBe("800");
+    expect(screen.getByText("✓ 借贷平衡")).toBeInTheDocument();
+  });
+
+  test("清空借方金额时撤销自动带出的贷方", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    const [d1, , , c2] = screen.getAllByPlaceholderText("0.00");
+    fireEvent.change(d1, { target: { value: "100" } });
+    expect(c2.value).toBe("100");
+    fireEvent.change(d1, { target: { value: "" } });
+    expect(c2.value).toBe("");
+  });
+
+  test("下一行已有金额时不覆盖用户已填内容", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    const [d1, , , c2] = screen.getAllByPlaceholderText("0.00");
+    fireEvent.change(c2, { target: { value: "50" } });
+    fireEvent.change(d1, { target: { value: "100" } });
+    expect(c2.value).toBe("50");
+  });
+
+  test("新增分录沿用上一条摘要（两条一组录入）", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    fireEvent.change(screen.getAllByPlaceholderText("摘要")[0], { target: { value: "计提工资" } });
+    // 两条一组：第二条摘要用【同上】带出，再接第三条
+    fireEvent.click(screen.getAllByText("同上")[1]);
+    fireEvent.click(screen.getByText("＋ 添加分录"));
+    const summaries = screen.getAllByPlaceholderText("摘要");
+    expect(summaries).toHaveLength(3);
+    expect(summaries[2].value).toBe("计提工资");
+  });
+
+  test("末行贷方回车新增分录并沿用摘要", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    fireEvent.change(screen.getAllByPlaceholderText("摘要")[1], { target: { value: "报销差旅费" } });
+    const inputs = screen.getAllByPlaceholderText("0.00");
+    fireEvent.keyDown(inputs[3], { key: "Enter" });
+    const summaries = screen.getAllByPlaceholderText("摘要");
+    expect(summaries).toHaveLength(3);
+    expect(summaries[2].value).toBe("报销差旅费");
+  });
+
+  test("红字（负数）金额可录入且平衡可保存", () => {
+    render(<VoucherEditor onSaved={() => {}} onCancel={() => {}} />);
+    const [d1, , , c2] = screen.getAllByPlaceholderText("0.00");
+    fireEvent.change(d1, { target: { value: "-100" } });
+    expect(c2.value).toBe("-100");
+    expect(screen.getByText("✓ 借贷平衡")).toBeInTheDocument();
+    expect(screen.getByText("保存凭证")).toBeEnabled();
   });
 });

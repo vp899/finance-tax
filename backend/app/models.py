@@ -115,6 +115,8 @@ class Voucher(Base):
     maker = Column(String(50), default="")      # 制单人
     reviewer = Column(String(50), default="")    # 审核人
     remark = Column(String(200), default="")
+    # 红字冲销：本凭证是“冲销凭证”时，指向被冲销的原凭证 id（原凭证保留不动）
+    reverse_of_id = Column(Integer, nullable=True, index=True)
     entries = relationship(
         "VoucherEntry", back_populates="voucher",
         cascade="all, delete-orphan", order_by="VoucherEntry.line_no"

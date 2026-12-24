@@ -298,6 +298,7 @@ def ensure_schema(db_path: str = None):
                 ("source_no", "VARCHAR(30) DEFAULT ''"),
                 ("maker", "VARCHAR(50) DEFAULT ''"),
                 ("reviewer", "VARCHAR(50) DEFAULT ''"),
+                ("reverse_of_id", "INTEGER"),
             ],
             "voucher_entries": [
                 ("spec", "VARCHAR(100) DEFAULT ''"),
