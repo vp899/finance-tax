@@ -350,6 +350,9 @@ def reverse_voucher(db: Session, voucher: Voucher, date: str = None,
     nv = create_voucher(
         db, date=date, vtype=vtype or voucher.vtype, entries=entries,
         status="posted", source="manual",
+        # 继承结转类型：利润表 / 所得税计提按 carryover_kind 剔除结转凭证，
+        # 冲销结转凭证的分录必须同样被剔除，否则冲销后利润表会把结转金额再算一遍
+        carryover_kind=voucher.carryover_kind,
         remark=f"红字冲销 {voucher.voucher_no}",
         reverse_of_id=voucher.id,
         # 历史导入凭证可能直接记在非末级科目上，冲销按其原样一对一生成；

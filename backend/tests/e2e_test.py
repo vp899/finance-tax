@@ -349,6 +349,14 @@ check("冲销后科目本期发生额为 0",
 st, inc4 = api("GET", "/api/reports/income?period=2026-04&mode=month")
 im4 = {r["name"].strip(): r for r in inc4["rows"]}
 eq("冲销后管理费用为 0", im4["管理费用"]["current"], 0.0)
+# 冲销后资产负债表同样要跟着回退：表内平衡 + 未分配利润变动 = 利润表净利润（跨年累计口径）
+st, bs4 = api("GET", "/api/reports/balance-sheet?period=2026-04")
+eq("冲销后资产负债表平衡", (st, bs4.get("balanced")), (200, True))
+bm4 = {r["name"]: r for r in bs4["rows"]}
+st, inc4y = api("GET", "/api/reports/income?period=2026-04&mode=range")
+eq("冲销后未分配利润与利润表勾稽",
+   round(bm4["未分配利润"]["ending"] - bm4["未分配利润"]["beginning"], 2),
+   inc4y["net_profit_ytd"])
 st, vd = api("POST", f"/api/vouchers/{rv0['id']}/void")
 check("已冲销凭证不能作废", st == 400, f"st={st} {vd}")
 

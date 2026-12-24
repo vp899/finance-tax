@@ -73,7 +73,7 @@ NEXT_PUBLIC_API_URL=http://your-host:8000 npm run build
 2. 【结转与结账】→【月份结账状态】：查看每月结账状态与月份数据（凭证张数/导入张数/借贷合计）
 3. 勾选月份 →【批量结账】（导入的历史凭证在其它系统已结过账，默认跳过全部结账检查）；可【同步月份数据】补齐会计期间、【批量反结账】回退
 
-### 测试体系（后端 425 + e2e 93 + 前端 128，全绿）
+### 测试体系（后端 436 + e2e 95 + 前端 128，全绿）
 
 | 测试套件 | 用例数 | 覆盖 |
 |---|---|---|
@@ -89,7 +89,8 @@ NEXT_PUBLIC_API_URL=http://your-host:8000 npm run build
 | `backend/tests/test_09_voucher_import.py` | 18 | 凭证导入新旧模板、字段落库、幂等合并、**负数红字金额原样入库**、错误路径 |
 | `backend/tests/test_10_batch_close.py` | 15 | 月份结账状态列表/月份数据、同步月份数据、月份批量结账/批量反结账（含跳过检查与逐月结果） |
 | `backend/tests/test_14_red_reverse.py` | 22 | **红字冲销**：负数同方向、原凭证保留与标记、净额归零（账簿/试算/利润表）、重复冲销/作废/草稿/结账期拦截、跨期冲销、数量红字、现金流量沿用、多行一一对冲、删除原凭证不悬空、结转凭证冲销同步记录 |
-| `backend/tests/e2e_test.py` | 93 断言 | 端到端完整业务流（建账→凭证→结转→报表→结账→导入导出→备份→**红字冲销**） |
+| `backend/tests/test_15_reverse_balance_sheet.py` | 11 | **冲销 × 资产负债表**：冲销后未分配利润/货币资金回退、结转后冲销、**冲销结转损益凭证利润表不双计**、跨年年初衔接、自建本年利润科目并入未分配利润 |
+| `backend/tests/e2e_test.py` | 95 断言 | 端到端完整业务流（建账→凭证→结转→报表→结账→导入导出→备份→**红字冲销**） |
 | `frontend/__tests__/api.test.js` | 27 | 金额/数量/单价/汇率格式化、期间计算、年度/区间口径、API 请求/错误处理/上传 |
 | `frontend/__tests__/ui.test.js` | 25 | Modal/Tabs/Money/Badge/Alert/PeriodRange/**Amt 红字展示**等基础组件 |
 | `frontend/__tests__/VoucherEditor.test.js` | 28 | 智能补全（拼音/键盘选择）、借贷平衡提示、保存载荷、错误展示、**摘要【同上】复制**、**借→下一条贷自动带出**、红字金额录入 |
@@ -100,7 +101,7 @@ NEXT_PUBLIC_API_URL=http://your-host:8000 npm run build
 | `frontend/__tests__/month_close.test.js` | 12 | 月份结账状态列表、批量结账/反结账、同步月份数据、选中月份全局同步 |
 
 ```bash
-# 后端（pytest 425 + e2e 93）
+# 后端（pytest 436 + e2e 95）
 cd backend && python3 -m pytest tests/ -q && python3 tests/e2e_test.py
 
 # 前端（jest 128）

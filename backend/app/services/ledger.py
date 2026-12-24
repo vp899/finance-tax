@@ -6,8 +6,10 @@
 - 负债/权益/收入类以贷方为正列示（= -net）。
 - 只有叶子科目允许记账/录入期初，汇总按科目编码前缀上卷。
 - 报表恒等式：Σ全部科目净额 = 0 ⇒ 资产 = 负债 + 所有者权益 + 本期净利润，
-  其中 未分配利润 = 3103+3104(贷方) + 未结转本年损益净额，保证任何结转状态下资产负债表均平衡。
+  其中 未分配利润 = 本年利润/利润分配科目(默认 3103/3104，可被结转配置改写；贷方)
+  + 未结转本年损益净额，保证任何结转/冲销状态下资产负债表均平衡。
 """
+import json
 from decimal import Decimal, ROUND_HALF_UP
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -80,6 +82,46 @@ def account_ids_for(db: Session, code: str, rollup: bool = True) -> list:
     if not rollup:
         return [acc.id]
     return [a.id for a in db.query(Account).filter(Account.code.like(f"{code}%")).all()]
+
+
+DEFAULT_PROFIT_CODES = ("3103", "3104")
+
+
+def profit_account_codes(db: Session) -> list:
+    """本年利润/利润分配科目编码：默认 3103/3104 + 结转配置里指定的利润科目。
+
+    结转本期损益、结转未分配利润两步的记账科目都可以在【结转配置】中改到自建科目
+    （如自建 3105 本年利润）。报表若只认 3103/3104，改配置后结转出来的利润会被
+    归到「其他权益」，未分配利润漏计、资产负债表与利润表对不上。
+    """
+    codes = list(DEFAULT_PROFIT_CODES)
+    for key in ("profit_account", "retained_account"):
+        v = get_setting(db, key, "")
+        if v:
+            codes.append(str(v).strip())
+    raw = get_setting(db, "carryover_config", "")
+    if raw:
+        try:
+            saved = json.loads(raw)
+        except ValueError:
+            saved = {}
+        steps = saved.get("steps") or {}
+        for kind, roles in (("profit", ("profit",)),
+                            ("retain_profit", ("profit", "retained"))):
+            accounts = ((steps.get(kind) or {}).get("accounts") or {})
+            for role in roles:
+                v = accounts.get(role)
+                if v:
+                    codes.append(str(v).strip())
+    return [c for c in dict.fromkeys(codes) if c]
+
+
+def profit_account_ids(db: Session) -> list:
+    """本年利润/利润分配科目 id（含下级）"""
+    ids = []
+    for code in profit_account_codes(db):
+        ids.extend(account_ids_for(db, code, rollup=True))
+    return list(dict.fromkeys(ids))
 
 
 def _entry_sums(db: Session, ids, from_period=None, to_period=None, period=None,
@@ -405,11 +447,12 @@ def pl_net_total(db: Session, to_period: str = None, before_period: str = None) 
 
 
 def undistributed_profit(db: Session, to_period: str = None, before_period: str = None) -> float:
-    """未分配利润（贷方为正）= 3103/3104 余额 + 未结转本年损益
+    """未分配利润（贷方为正）= 本年利润/利润分配余额 + 未结转本年损益
 
+    本年利润/利润分配科目 = 3103/3104 + 结转配置中指定的科目（见 profit_account_codes），
     任何结转状态下都成立，且跨年连续：年初未分配利润 = 上年末未分配利润。
     """
-    ids = account_ids_for(db, "3103") + account_ids_for(db, "3104")
+    ids = profit_account_ids(db)
     if before_period is not None:
         d, c = opening_sums(db, ids, before_period)
         bal = r2(d - c)
@@ -642,8 +685,7 @@ def _bs_extras(db: Session, period: str, year: str):
             for code in rest[0]:
                 if not code.startswith("__"):
                     covered.update(account_ids_for(db, code, rollup=True))
-    covered.update(account_ids_for(db, "3103", rollup=True))
-    covered.update(account_ids_for(db, "3104", rollup=True))
+    covered.update(profit_account_ids(db))  # 3103/3104 + 结转配置的利润科目（已并入未分配利润）
     names = {"cost": "存货", "asset": "其他流动资产",
              "liability": "其他应付款", "equity": "其他权益"}
     end = {v: 0.0 for v in names.values()}
