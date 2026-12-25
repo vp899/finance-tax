@@ -35,6 +35,12 @@ export default function DataPage() {
           (r.red_rows
             ? `；${r.red_rows} 行红字（负数）金额已原样入库`
             : "") +
+          (r.reversed_marked
+            ? `；识别冲销凭证 ${r.reversed_marked} 张（原凭证已标记“已红冲”）`
+            : "") +
+          (r.reverse_unmatched?.length
+            ? `；${r.reverse_unmatched.length} 张冲销凭证未找到被冲销凭证`
+            : "") +
           (r.errors?.length ? `；跳过 ${r.errors.length} 条问题数据：${r.errors.slice(0, 3).join("；")}` : ""),
       });
     } catch (e) {
@@ -60,6 +66,7 @@ export default function DataPage() {
         r.opening_rows ? `期初 ${r.opening_rows} 行（${r.opening_year} 年度）` : "",
         r.created_accounts?.length ? `自动新增科目 ${r.created_accounts.length} 个` : "",
         r.red_rows ? `红字（负数）金额 ${r.red_rows} 行原样入库` : "",
+        r.reversed_marked ? `识别冲销凭证 ${r.reversed_marked} 张` : "",
       ].filter(Boolean);
       setDetailMsg({
         type: r.errors?.length || r.draft_vouchers ? "warn" : "success",

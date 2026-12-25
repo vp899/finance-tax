@@ -184,6 +184,34 @@ function VoucherList() {
     }
   };
 
+  /* 识别冲销：按摘要中的【冲销 2023-02-28 记-011号凭证】引用补上冲销关系 */
+  const detectReversals = async () => {
+    setError("");
+    setInfo("");
+    try {
+      const r = await apiPost("/api/vouchers/detect-reversals");
+      const unmatched = r.unmatched?.length || 0;
+      if (r.marked) {
+        setInfo(
+          `已识别 ${r.marked} 张冲销凭证，原凭证标记为【已红冲】` +
+            (unmatched ? `；另有 ${unmatched} 张未找到被冲销凭证` : "")
+        );
+      } else {
+        setInfo(
+          unmatched
+            ? `未识别到新的冲销关系：${unmatched} 张冲销凭证未找到被冲销的原凭证（摘要引用的凭证号或日期对不上）`
+            : "未识别到新的冲销凭证（摘要中没有【冲销 日期 记-011号凭证】式引用）"
+        );
+      }
+      if (r.warnings?.length) {
+        setError(r.warnings.map((w) => w.message || w).join("；"));
+      }
+      load();
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {error && <Alert onClose={() => setError("")}>{error}</Alert>}
@@ -215,6 +243,13 @@ function VoucherList() {
           />
           <button className="btn-ghost" onClick={load}>查询</button>
           <div className="flex-1" />
+          <button
+            className="btn-ghost"
+            onClick={detectReversals}
+            title="按摘要中的【冲销 2023-02-28 记-011号凭证】引用识别冲销关系，原凭证标记【已红冲】"
+          >
+            识别冲销
+          </button>
           <a
             className="btn-ghost"
             href={downloadUrl(`/api/data/export/vouchers?from_period=${rangeFromTo(range).fp}&to_period=${rangeFromTo(range).tp}`)}
@@ -261,7 +296,11 @@ function VoucherList() {
                           <Badge color="amber">已红冲</Badge>
                         </span>
                       )}
-                      {v.reverse_of_id && <Badge color="blue">红冲凭证</Badge>}
+                      {v.reverse_of_id && (
+                        <span title={v.reverse_of_no ? `冲销的是 ${v.reverse_of_no}` : "红字冲销凭证"}>
+                          <Badge color="blue">红冲凭证</Badge>
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td className="td text-xs text-slate-400">

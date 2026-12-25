@@ -1,4 +1,5 @@
-"""凭证服务：编号、校验、现金流量自动对照"""
+"""凭证服务：编号、校验、现金流量自动对照、红字冲销、冲销关系识别"""
+import re
 from datetime import datetime
 from sqlalchemy.orm import Session
 from ..models import (
@@ -370,3 +371,176 @@ def reverse_voucher(db: Session, voucher: Voucher, date: str = None,
         rec.note = (f"{note}（红字冲销 {nv.voucher_no}）" if note
                     else f"红字冲销 {nv.voucher_no}")[:200]
     return nv
+
+
+# ---------------- 冲销关系识别（按摘要引用，导入数据补状态） ----------------
+
+# 其它系统导出的冲销凭证没有结构化关联字段，只在摘要里写被冲销的凭证，例如：
+#   【冲销 2023-02-28 记-011号凭证】 发放2023年1月工资
+#   【红字冲销：2023-02-28 记-11 号凭证】…
+#   【冲销 第011号凭证】…
+# 下面两个正则只负责“解析引用”，是否真的建立关联由 sweep_reversals 解析目标凭证后决定。
+_REF_DATE = (r"(?:(?P<year>\d{4})\s*[-/.年]\s*(?P<month>\d{1,2})\s*[-/.月]\s*"
+             r"(?P<day>\d{1,2})\s*[日号]?\s*)?")
+
+# 主形态：……冲销 [日期] 记-011号凭证
+REVERSAL_REF_RE = re.compile(
+    r"[【\[]?\s*(?:红字)?冲销(?:凭证)?\s*[：:]?\s*[【\[]?\s*" + _REF_DATE +
+    r"(?P<no>[^\s，,。；;：:】\[\]（）()]{1,20}?)\s*(?:号\s*)?(?:记账)?凭证"
+)
+
+# 括号收尾形态：……【冲销 记-011】……（编号须含数字，避免误判普通文字）
+REVERSAL_REF_BRACKET_RE = re.compile(
+    r"【\s*(?:红字)?冲销(?:凭证)?\s*[：:]?\s*" + _REF_DATE +
+    r"(?P<no>[^\s】]{0,10}\d{1,8})\s*】"
+)
+
+
+def parse_reversal_ref(summary: str):
+    """从摘要中解析被冲销凭证的引用，返回 {"date": "YYYY-MM-DD"|None, "no": "记-011", "text": 原始片段}
+
+    识别不到返回 None。本系统自己生成的“冲销：xxx”摘要没有凭证号，不会命中。
+    """
+    text = (summary or "").strip()
+    if not text or "冲销" not in text:
+        return None
+    m = REVERSAL_REF_RE.search(text) or REVERSAL_REF_BRACKET_RE.search(text)
+    if not m:
+        return None
+    no = (m.group("no") or "").strip(" 　:：-—")
+    if not no:
+        return None
+    date = None
+    if m.group("year"):
+        try:
+            y, mo, d = int(m.group("year")), int(m.group("month")), int(m.group("day"))
+            date = f"{y:04d}-{mo:02d}-{d:02d}"
+        except (TypeError, ValueError):
+            date = None
+    return {"date": date, "no": no, "text": m.group(0).strip()}
+
+
+def _no_parts(no: str):
+    """凭证号拆成（凭证字前缀, 序号），用于跨格式比对
+
+    “记-011” →（记, 11）；“记-202302-011” →（记, 11）；“第011号” →（'', 11）；
+    “011” →（'', 11）。前缀只在两边都有值时参与比对（兼容导入系统自造编号）。
+    """
+    t = (no or "").strip().replace("号", "").replace("凭证", "").replace("第", "")
+    for ch in "—－–_ 　":
+        t = t.replace(ch, "-")
+    parts = [p for p in t.split("-") if p != ""]
+    if not parts:
+        return ("", None)
+    tail = parts[-1]
+    if tail.isdigit():
+        seq, pre = int(tail), (parts[0] if len(parts) > 1 else "")
+    else:
+        m = re.search(r"(\d+)$", tail)
+        if not m:
+            return ("", None)
+        seq = int(m.group(1))
+        pre = tail[:m.start()] or (parts[0] if len(parts) > 1 else "")
+    if pre.isdigit():
+        pre = ""
+    return (pre, seq)
+
+
+def _no_matches(no_a: str, no_b: str) -> bool:
+    """两个凭证号是否指向同一张凭证（序号一致，且前缀一致或有一方为空）"""
+    pa = _no_parts(no_a)
+    pb = _no_parts(no_b)
+    if pa[1] is None or pb[1] is None:
+        return False
+    if pa[1] != pb[1]:
+        return False
+    return not pa[0] or not pb[0] or pa[0] == pb[0]
+
+
+def _match_reversal_target(vouchers: list, ref: dict, source: Voucher):
+    """按摘要引用找到被冲销的原凭证：同日期优先 → 同期次之；排除自身/已作废"""
+    ref_no = ref.get("no") or ""
+    ref_date = ref.get("date")
+    best, best_score = None, 0
+    for v in vouchers:
+        if v.id == source.id or v.status == "voided":
+            continue
+        if not (_no_matches(v.source_no, ref_no) or _no_matches(v.voucher_no, ref_no)):
+            continue
+        score = 1  # 编号命中
+        if ref_date:
+            if v.date == ref_date:
+                score += 3
+            elif v.period == ref_date[:7]:
+                score += 1
+            else:
+                continue  # 摘要写明了日期却对不上，不作为目标
+        if (v.source_no or "").strip() == ref_no or (v.voucher_no or "").strip() == ref_no:
+            score += 1  # 编号完全一致再加一分
+        if score > best_score:
+            best, best_score = v, score
+    return best
+
+
+def _same_side_positive(source_entries, target_entries) -> bool:
+    """冲销凭证是否“同方向正数”（等于把原凭证又记一遍，净额不会归零）"""
+    sides = set()
+    for e in target_entries:
+        if L.r2(e.debit or 0) > 0:
+            sides.add((e.account_id, "D"))
+        if L.r2(e.credit or 0) > 0:
+            sides.add((e.account_id, "C"))
+    for e in source_entries:
+        if L.r2(e.debit or 0) > 0 and (e.account_id, "D") in sides:
+            return True
+        if L.r2(e.credit or 0) > 0 and (e.account_id, "C") in sides:
+            return True
+    return False
+
+
+def sweep_reversals(db: Session) -> dict:
+    """识别“冲销凭证”并按摘要引用回填 reverse_of_id（幂等，可反复执行）。
+
+    导入其它系统的数据时，冲销凭证与原凭证只是两张普通凭证，凭证列表/详情看不出
+    冲销关系。这里解析摘要中的引用（如“【冲销 2023-02-28 记-011号凭证】…”），
+    把冲销凭证的 reverse_of_id 指向原凭证：原凭证显示“已红冲”，冲销凭证显示
+    “红冲凭证”并可跳转，后续修改/重复冲销/作废的保护规则也随之生效。
+
+    - 只处理 status=posted 且尚未挂接原凭证的凭证（已有关系不覆盖）；
+    - 引用的原凭证必须存在于本账套（找不到只记录 unmatched，不猜测）；
+    - 冲销结转凭证时继承其 carryover_kind，避免利润表把结转金额再算一遍；
+    - 金额为“同方向正数”时给出 warnings（净额不会归零，需人工核对）。
+    """
+    vouchers = db.query(Voucher).order_by(Voucher.date, Voucher.id).all()
+    marked, unmatched, warnings = 0, [], []
+    for v in vouchers:
+        if v.status != "posted" or v.reverse_of_id:
+            continue
+        ref = None
+        for e in v.entries:
+            ref = parse_reversal_ref(e.summary)
+            if ref:
+                break
+        if not ref:
+            continue
+        target = _match_reversal_target(vouchers, ref, v)
+        if not target:
+            unmatched.append({
+                "voucher_no": v.voucher_no, "source_no": v.source_no or "",
+                "date": v.date, "ref": ref["text"], "ref_no": ref["no"],
+            })
+            continue
+        v.reverse_of_id = target.id
+        marked += 1
+        if target.carryover_kind and not v.carryover_kind:
+            v.carryover_kind = target.carryover_kind
+        if _same_side_positive(v.entries, target.entries):
+            warnings.append({
+                "voucher_no": v.voucher_no, "date": v.date,
+                "reverse_of": target.voucher_no,
+                "message": (f"{v.voucher_no} 摘要声明冲销 {target.voucher_no}，"
+                            "但金额为同方向正数（未按红字取负），"
+                            "冲销后净额不会归零，请核对金额方向"),
+            })
+    db.flush()
+    return {"marked": marked, "unmatched": unmatched, "warnings": warnings}

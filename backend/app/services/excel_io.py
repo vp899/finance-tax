@@ -339,9 +339,15 @@ def import_vouchers(db: Session, data: bytes):
     # 保证利润表/所得税计提/结账检查在导入数据上口径正确；可重复执行（幂等）
     from . import carryover as C
     sweep = C.sweep_carryover(db)
+    # 识别冲销凭证：其它系统的冲销凭证只在摘要里写“【冲销 2023-02-28 记-011号凭证】…”，
+    # 按摘要引用回填冲销关系，原凭证显示“已红冲”、冲销凭证显示“红冲凭证”（幂等）
+    rev = V.sweep_reversals(db)
     return {"created": created, "merged": merged, "skipped": skipped,
             "red_rows": red_rows, "zero_rows": zero_rows,
             "carryover_marked": sweep["marked"], "carryover_records": sweep["records"],
+            "reversed_marked": rev["marked"],
+            "reverse_unmatched": rev["unmatched"][:20],
+            "reverse_warnings": rev["warnings"][:20],
             "errors": errors}
 
 

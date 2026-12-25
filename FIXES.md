@@ -1,6 +1,60 @@
 # 本次修复说明（2026-10-03）
 
-## V22：冲销后资产负债表 / 利润表不勾稽（2026-12-24）
+## V23：导入的冲销凭证看不到「冲销状态」（2026-12-25）
+
+**现象**：把别的系统导出的账（含冲销凭证）用【数据管理】→【凭证导入】导进来后，
+凭证 A 和冲销凭证 A 都只是两张普通凭证；查看凭证时既看不到「已红冲」，也看不出
+冲销凭证冲的是哪一张，只能人工盯着摘要
+`【冲销 2023-02-28 记-011号凭证】 发放2023年1月工资` 去猜。
+
+### 1. 根因：导入只落金额，不认识「摘要里的冲销引用」
+
+- 本系统自己做的【红字冲销】会在凭证上写 `reverse_of_id`，列表/详情据此显示
+  「已红冲 / 红冲凭证」。
+- 但导入流程（`services/excel_io.import_vouchers`、`services/detail_io`）只按
+  「凭证日期 + 凭证号」合并行、调用 `create_voucher()` 落库，**没有任何冲销关系识别**：
+  `reverse_of_id` 永远是 `None`，于是原凭证 `is_reversed = False`，
+  冲销凭证在列表里也没有「红冲凭证」标记，详情弹窗不会出现冲销关系条。
+- 其它系统导出时并不带关联字段，冲销信息只存在于摘要文本（`【冲销 日期 记-011号凭证】…`）。
+
+### 2. 修复：按摘要引用识别冲销关系并回填 `reverse_of_id`
+
+- `services/vouchers.py` 新增：
+  - `parse_reversal_ref(summary)`：解析摘要中的冲销引用，兼容
+    `【冲销 2023-02-28 记-011号凭证】`、`冲销 记-011号凭证`、`红字冲销【记-011号凭证】`、
+    `【红字冲销：2023-02-28 记-11 号凭证】`、`冲销2023年2月28日记-011号凭证`、
+    `【冲销 第011号凭证】` 等写法（日期、括号、【】、凭证字「记/转/收/付」、前导零、
+    空格都可缺省）。本系统自己生成的「冲销：xxx」摘要没有凭证号，不会误判。
+  - `_no_parts/_no_matches`：凭证号跨格式比对——`记-011`、`记-202302-011`、`011`、
+    `第011号` 都按「凭证字 + 序号」对齐（一方没有凭证字时只比序号）。
+  - `_match_reversal_target()`：按引用找原凭证，**同日期优先、同期次之**；
+    摘要写了日期却对不上任何期间的，视为引用不可靠，不做关联（避免猜错）。
+  - `sweep_reversals(db)`：扫描 `status=posted` 且尚无 `reverse_of_id` 的凭证，
+    逐条解析摘要引用并回填关联；顺带
+    ① 继承原结转凭证的 `carryover_kind`（结转凭证被导入冲销时利润表不双计）；
+    ② 金额是「同方向正数」（没按红字取负，冲销后净额不会归零）时给出 `warnings`；
+    ③ 找不到原凭证只进 `unmatched` 清单，不猜测。**幂等**，可反复执行。
+- 接入点：
+  - `import_vouchers()`（Excel 凭证导入）与 `import_detail_ledger()`（明细账导入）在
+    `sweep_carryover()` 之后调用 `sweep_reversals()`，导入结果返回
+    `reversed_marked` / `reverse_unmatched` / `reverse_warnings`；
+  - 新接口 `POST /api/vouchers/detect-reversals`：对**已有数据**（含历史手工录入）重跑识别；
+  - `GET /api/vouchers` 列表补充 `reverse_of_no`（冲销凭证直接显示冲的是哪张）；
+  - 前端凭证列表新增【识别冲销】按钮（导入完成后也可手动补状态），
+    数据管理的导入结果提示「识别冲销凭证 N 张（原凭证已标记“已红冲”）」、
+    「N 张冲销凭证未找到被冲销凭证」。
+
+修复后：原凭证显示【已红冲】（`is_reversed`，并注明被哪张凭证冲销）、冲销凭证显示
+【红冲凭证】并在详情里可点击跳回原凭证；原凭证的修改/作废/重复冲销保护规则同样生效。
+
+### 3. 全量回归（全部重跑，全绿）
+
+- 后端 pytest：**448 passed**（新增 `tests/test_16_import_reversal.py` 12 项）
+- 端到端 `tests/e2e_test.py`：**101 项通过**（新增「导入冲销凭证识别」章节 6 项）
+- 前端 jest：**131 passed**（`red_reverse.test.js` 新增 3 项【识别冲销】交互）
+- 前端 `npx next build` 构建通过
+
+## ## V22：冲销后资产负债表 / 利润表不勾稽（2026-12-24）
 
 **现象**：红字冲销之后，资产负债表算得不对——「未分配利润」和利润表「净利润」对不上，
 差额正好等于被冲销的那笔结转金额（收入翻倍、费用翻倍、净利润翻倍）。
@@ -252,4 +306,19 @@ frontend/app/settings/page.js           科目期初自动年期初展示/保存
 frontend/components/Nav.js              选中月份配色
 frontend/app/globals.css                输入框/月份选择器配色
 frontend/__tests__/balance_table.test.js 新增前端测试
+```
+
+### V23 涉及文件
+
+```
+backend/app/services/vouchers.py          摘要冲销引用解析 + 冲销关系识别（sweep_reversals）
+backend/app/services/excel_io.py          凭证导入后识别冲销关系，返回识别结果
+backend/app/services/detail_io.py         明细账导入后识别冲销关系
+backend/app/routers/vouchers.py           POST /api/vouchers/detect-reversals；列表补 reverse_of_no
+backend/tests/test_16_import_reversal.py  新增回归测试（12 项，含红字冲销用例）
+backend/tests/e2e_test.py                 端到端新增「导入冲销凭证识别」6 项断言
+frontend/app/vouchers/page.js             凭证列表【识别冲销】按钮、红冲凭证跳转提示
+frontend/app/data/page.js                 导入结果展示冲销识别/未匹配提示
+frontend/__tests__/red_reverse.test.js    新增【识别冲销】交互测试 3 项
+README.md / FIXES.md                      文档与测试口径更新
 ```

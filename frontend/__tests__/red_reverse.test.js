@@ -166,3 +166,54 @@ describe("凭证详情中的红字冲销", () => {
     expect(within(modal).getByText("记-202601-001")).toBeInTheDocument();
   });
 });
+
+describe("凭证列表【识别冲销】（导入数据按摘要补冲销状态）", () => {
+  test("按钮存在，点击后调用识别接口并提示识别数量", async () => {
+    mockApi({
+      "POST /api/vouchers/detect-reversals": {
+        marked: 2,
+        unmatched: [],
+        warnings: [],
+      },
+    });
+    render(<VouchersPage />);
+    await waitFor(() => expect(screen.getByText("记-202601-001")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("识别冲销"));
+    await waitFor(() =>
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/api/vouchers/detect-reversals"),
+        expect.objectContaining({ method: "POST" })
+      )
+    );
+    await waitFor(() =>
+      expect(screen.getByText(/已识别 2 张冲销凭证/)).toBeInTheDocument()
+    );
+  });
+
+  test("未识别到冲销关系时给出说明", async () => {
+    mockApi({ "POST /api/vouchers/detect-reversals": { marked: 0, unmatched: [], warnings: [] } });
+    render(<VouchersPage />);
+    await waitFor(() => expect(screen.getByText("记-202601-001")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("识别冲销"));
+    await waitFor(() =>
+      expect(screen.getByText(/未识别到新的冲销凭证/)).toBeInTheDocument()
+    );
+  });
+
+  test("引用对不上时提示未找到被冲销凭证，金额方向异常时提示核对", async () => {
+    mockApi({
+      "POST /api/vouchers/detect-reversals": {
+        marked: 1,
+        unmatched: [{ voucher_no: "记-202601-009", ref_no: "记-202601-999" }],
+        warnings: [{ voucher_no: "记-202601-009", message: "金额为同方向正数，请核对金额方向" }],
+      },
+    });
+    render(<VouchersPage />);
+    await waitFor(() => expect(screen.getByText("记-202601-001")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("识别冲销"));
+    await waitFor(() =>
+      expect(screen.getByText(/1 张未找到被冲销凭证/)).toBeInTheDocument()
+    );
+    expect(screen.getByText(/同方向正数/)).toBeInTheDocument();
+  });
+});

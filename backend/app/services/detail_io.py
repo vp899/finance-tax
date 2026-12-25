@@ -534,6 +534,10 @@ def import_detail_ledger(db: Session, data: bytes, opening_year: str = None) -> 
     # 识别结转类凭证并登记结转（与凭证导入同口径）；可重复执行（幂等）
     from . import carryover as C
     sweep = C.sweep_carryover(db)
+    # 识别冲销凭证（摘要中的“【冲销 2023-02-28 记-011号凭证】”引用），幂等
+    rev = V.sweep_reversals(db)
+    for w in rev["warnings"]:
+        warnings.append(w["message"])
     if abs(total_od - total_oc) >= 0.005 and opening_rows:
         warnings.append(
             f"期初试算不平衡：借方 {total_od:.2f} ≠ 贷方 {total_oc:.2f}（可能只导入了部分科目）")
@@ -559,6 +563,9 @@ def import_detail_ledger(db: Session, data: bytes, opening_year: str = None) -> 
         "red_rows": red_rows,
         "carryover_marked": sweep["marked"],
         "carryover_records": sweep["records"],
+        "reversed_marked": rev["marked"],
+        "reverse_unmatched": rev["unmatched"][:20],
+        "reverse_warnings": rev["warnings"][:20],
         "errors": errors,
         "warnings": warnings,
     }

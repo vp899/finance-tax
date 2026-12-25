@@ -69,6 +69,13 @@ def list_vouchers(period: str = None, year: str = None, from_period: str = None,
     rev_rows = db.query(Voucher.reverse_of_id, Voucher.voucher_no).filter(
         Voucher.reverse_of_id.isnot(None), Voucher.status != "voided").all()
     reversed_by = {rid: no for rid, no in rev_rows}
+    # 冲销凭证 → 被冲销原凭证号（列表上也直接显示红冲的是哪张凭证）
+    target_ids = {v.reverse_of_id for v in rows if v.reverse_of_id}
+    reverse_of_no = {}
+    if target_ids:
+        for tid, tno in db.query(Voucher.id, Voucher.voucher_no).filter(
+                Voucher.id.in_(target_ids)).all():
+            reverse_of_no[tid] = tno
     out = []
     for v in rows:
         d = _v2d(v, with_entries=False)
@@ -78,8 +85,21 @@ def list_vouchers(period: str = None, year: str = None, from_period: str = None,
         d["first_summary"] = v.entries[0].summary if v.entries else ""
         d["is_reversed"] = v.id in reversed_by
         d["reversed_by_no"] = reversed_by.get(v.id, "")
+        d["reverse_of_no"] = reverse_of_no.get(v.reverse_of_id, "")
         out.append(d)
     return {"total": total, "page": page, "size": size, "rows": out}
+
+
+@router.post("/detect-reversals")
+def detect_reversals(db: Session = Depends(get_db)):
+    """重新识别冲销关系（按摘要中的【冲销 X 记-011号凭证】引用；幂等）
+
+    导入的其它系统数据、历史手工录入的冲销凭证，都可以用本接口补上
+    “已红冲 / 红冲凭证”状态，不必逐张手工处理。
+    """
+    res = V.sweep_reversals(db)
+    db.commit()
+    return res
 
 
 @router.get("/summary")

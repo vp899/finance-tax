@@ -360,6 +360,34 @@ eq("冲销后未分配利润与利润表勾稽",
 st, vd = api("POST", f"/api/vouchers/{rv0['id']}/void")
 check("已冲销凭证不能作废", st == 400, f"st={st} {vd}")
 
+print("== 15. 导入冲销凭证识别（摘要引用补冲销状态） ==")
+# 其它系统导出的冲销凭证只在摘要里写被冲销凭证，导入后按摘要引用补上“已红冲”状态
+# 2026-05 一对净额为 0 的凭证，不影响其它章节金额断言
+st, ra0 = api("POST", "/api/vouchers", {
+    "date": "2026-05-10", "entries": [
+        {"account_id": acc_id["560204"], "summary": "发放工资", "debit": 300},
+        {"account_id": acc_id["1002"], "summary": "发放工资", "credit": 300}]})
+eq("待识别冲销的原凭证创建", (st, ra0.get("total_debit")), (200, 300.0))
+st, ra1 = api("POST", "/api/vouchers", {
+    "date": "2026-05-31", "entries": [
+        {"account_id": acc_id["560204"],
+         "summary": f"【冲销 2026-05-10 {ra0['voucher_no']}号凭证】 发放工资", "debit": -300},
+        {"account_id": acc_id["1002"],
+         "summary": f"【冲销 2026-05-10 {ra0['voucher_no']}号凭证】 发放工资", "credit": -300}]})
+check("摘要带冲销引用的凭证创建", st == 200 and ra1["reverse_of_id"] is None,
+      f"st={st} {ra1 if st != 200 else ''}")
+st, rr = api("POST", "/api/vouchers/detect-reversals")
+check("识别冲销关系", st == 200 and rr["marked"] >= 1, f"st={st} {rr}")
+st, ra0d = api("GET", f"/api/vouchers/{ra0['id']}")
+check("识别后原凭证显示已红冲",
+      st == 200 and ra0d["is_reversed"] and ra0d["reversed_by"][0]["id"] == ra1["id"],
+      str(ra0d)[:200])
+st, ra1d = api("GET", f"/api/vouchers/{ra1['id']}")
+check("识别后冲销凭证指向原凭证", st == 200 and ra1d["reverse_of_id"] == ra0["id"],
+      str(ra1d)[:200])
+st, rr2 = api("POST", "/api/vouchers/detect-reversals")
+check("重复识别幂等", st == 200 and rr2["marked"] == 0, f"st={st} {rr2}")
+
 print("\n" + "=" * 50)
 print(f"通过 {PASS} 项，失败 {FAIL} 项")
 if failures:
