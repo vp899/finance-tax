@@ -79,7 +79,7 @@ NEXT_PUBLIC_API_URL=http://your-host:8000 npm run build
 2. 【结转与结账】→【月份结账状态】：查看每月结账状态与月份数据（凭证张数/导入张数/借贷合计）
 3. 勾选月份 →【批量结账】（导入的历史凭证在其它系统已结过账，默认跳过全部结账检查）；可【同步月份数据】补齐会计期间、【批量反结账】回退
 
-### 测试体系（后端 448 + e2e 101 + 前端 131，全绿）
+### 测试体系（后端 464 + e2e 113 + 前端 131，全绿）
 
 | 测试套件 | 用例数 | 覆盖 |
 |---|---|---|
@@ -97,7 +97,8 @@ NEXT_PUBLIC_API_URL=http://your-host:8000 npm run build
 | `backend/tests/test_14_red_reverse.py` | 22 | **红字冲销**：负数同方向、原凭证保留与标记、净额归零（账簿/试算/利润表）、重复冲销/作废/草稿/结账期拦截、跨期冲销、数量红字、现金流量沿用、多行一一对冲、删除原凭证不悬空、结转凭证冲销同步记录 |
 | `backend/tests/test_15_reverse_balance_sheet.py` | 11 | **冲销 × 资产负债表**：冲销后未分配利润/货币资金回退、结转后冲销、**冲销结转损益凭证利润表不双计**、跨年年初衔接、自建本年利润科目并入未分配利润 |
 | `backend/tests/test_16_import_reversal.py` | 12 | **导入冲销凭证识别**：摘要四种写法（带日期/不带日期/红字/年月日）、原凭证标记已红冲、冲销凭证关联与详情跳转、净额归零、引用对不上不误标、同方向正数告警、重复识别/重复导入幂等、已冲销凭证防修改/防作废/防重复冲销、手工凭证识别 |
-| `backend/tests/e2e_test.py` | 101 断言 | 端到端完整业务流（建账→凭证→结转→报表→结账→导入导出→备份→**红字冲销**→**导入冲销识别**） |
+| `backend/tests/test_17_multi_salary_carryover.py` | 16 | **多笔计提工资 × 结转本期损益**：同期多笔工资合计结转、上期金额取合计、父科目（非末级）自身发生额结平、反结转后重新结转、三表勾稽与结账 |
+| `backend/tests/e2e_test.py` | 113 断言 | 端到端完整业务流（建账→凭证→结转→报表→结账→导入导出→备份→**红字冲销**→**导入冲销识别**→**多笔计提工资结转**） |
 | `frontend/__tests__/api.test.js` | 27 | 金额/数量/单价/汇率格式化、期间计算、年度/区间口径、API 请求/错误处理/上传 |
 | `frontend/__tests__/ui.test.js` | 25 | Modal/Tabs/Money/Badge/Alert/PeriodRange/**Amt 红字展示**等基础组件 |
 | `frontend/__tests__/VoucherEditor.test.js` | 28 | 智能补全（拼音/键盘选择）、借贷平衡提示、保存载荷、错误展示、**摘要【同上】复制**、**借→下一条贷自动带出**、红字金额录入 |
@@ -108,7 +109,7 @@ NEXT_PUBLIC_API_URL=http://your-host:8000 npm run build
 | `frontend/__tests__/month_close.test.js` | 12 | 月份结账状态列表、批量结账/反结账、同步月份数据、选中月份全局同步 |
 
 ```bash
-# 后端（pytest 448 + e2e 101）
+# 后端（pytest 464 + e2e 113）
 cd backend && python3 -m pytest tests/ -q && python3 tests/e2e_test.py
 
 # 前端（jest 131）
@@ -139,7 +140,7 @@ finance-tax-system/
 │   │   │   └── excel_io.py   # Excel 导入导出
 │   │   └── routers/          # accounts/vouchers/books/reports/carryover/settings/data_io
 │   ├── data/finance.db       # SQLite 数据文件（备份即拷贝此文件或用备份接口）
-│   └── tests/                 # pytest 用例（test_00~14）+ e2e_test.py
+│   └── tests/                 # pytest 用例（test_00~17）+ e2e_test.py
 └── frontend/
     ├── app/                  # 仪表盘/凭证/账簿/报表/结转/设置/数据管理
     ├── components/           # Nav、凭证编辑器（智能补全）、UI 组件（含年度/区间选择器）

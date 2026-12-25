@@ -81,9 +81,11 @@ def resolve_account(db: Session, code: str, *, name: str = None,
     return n
 
 
-def _mk(db: Session, kind: str, period: str, date: str, entries: list, note: str = "") -> dict:
+def _mk(db: Session, kind: str, period: str, date: str, entries: list, note: str = "",
+        allow_nonleaf: bool = False) -> dict:
     v = V.create_voucher(db, date=date, vtype="转", entries=entries,
-                         source="carryover", carryover_kind=kind, remark=note)
+                         source="carryover", carryover_kind=kind, remark=note,
+                         allow_nonleaf=allow_nonleaf)
     rec = CarryoverRecord(kind=kind, period=period, voucher_id=v.id,
                           created_at=V.now_str(), note=note,
                           amount=L.r2(sum(e.get("debit", 0) for e in entries)))
@@ -99,12 +101,25 @@ def _month_date(period: str) -> str:
 
 
 def _last_amount(db: Session, kind: str, period: str) -> float:
-    rec = db.query(CarryoverRecord).filter(
+    """上一个有结转记录的期间的结转额合计（同期间多笔要合计）。
+
+    同一期间允许对同一步骤执行多笔（如一个月内两次计提工资），
+    若只取其中一笔，下一步按“上期金额”计提时费用就会少计/多计，
+    随之把本期损益算错，因此这里必须按“最近一个有记录的期间”合计。
+    """
+    last_period = db.query(CarryoverRecord.period).filter(
         CarryoverRecord.kind == kind,
         CarryoverRecord.period < period,
         CarryoverRecord.status == "active",
-    ).order_by(CarryoverRecord.period.desc()).first()
-    return L.r2(rec.amount) if rec else 0.0
+    ).order_by(CarryoverRecord.period.desc()).limit(1).scalar()
+    if not last_period:
+        return 0.0
+    amounts = [r.amount or 0 for r in db.query(CarryoverRecord).filter(
+        CarryoverRecord.kind == kind,
+        CarryoverRecord.period == last_period,
+        CarryoverRecord.status == "active",
+    ).all()]
+    return L.r2(sum(amounts))
 
 
 def _period_income(db: Session, period: str) -> float:
@@ -303,9 +318,13 @@ def save_config(db: Session, payload: dict) -> dict:
 #   {"lines": [{"code","name","summary","debit","credit"}...], "amount": 借方合计,
 #    "note": 备注, "skip": 跳过原因(可选), "info": 预览信息(可选)}
 
-def _line(code: str, name: str, summary: str, debit: float = 0.0, credit: float = 0.0):
-    return {"code": code, "name": name, "summary": summary,
-            "debit": L.r2(debit), "credit": L.r2(credit)}
+def _line(code: str, name: str, summary: str, debit: float = 0.0, credit: float = 0.0,
+          nonleaf: bool = False):
+    ln = {"code": code, "name": name, "summary": summary,
+          "debit": L.r2(debit), "credit": L.r2(credit)}
+    if nonleaf:  # 非末级科目自身有余额时，结转分录必须直接记在该科目上
+        ln["nonleaf"] = True
+    return ln
 
 
 def _manual_amount(db, kind: str, period: str, amount, cfg) -> float:
@@ -499,25 +518,37 @@ def plan_amortization(db, period, cfg=None):
 
 
 def plan_profit(db, period, cfg=None):
+    """结转本期损益：把损益类科目本期发生额转入本年利润。
+
+    口径与报表/结账检查（ledger.pl_net_total、trial_balance）一致：
+    除了末级科目，历史上被直接记账的非末级损益科目（如先记在 560201，
+    之后在 560201 下新增明细科目使其中途变成父科目；或导入数据直接记在
+    管理费用 5602 上）也要结平，否则这些余额漏结转，利润表与本年利润对不上，
+    结账时又会提示“本期损益尚未结平”，看似结转过却怎么都结不了账。
+    """
     cfg = cfg or get_config(db)
     accs = cfg["steps"]["profit"]["accounts"]
     lines, info_lines = [], []
     total_income = total_expense = 0.0
-    for a in db.query(Account).filter(Account.is_leaf == 1).all():
-        if a.category not in ("income", "expense"):
+    own = L._accounts_with_own_data(db)
+    for a in db.query(Account).filter(Account.category.in_(("income", "expense"))).all():
+        # 末级科目 + 自身有记账/期初的非末级科目（只计自身发生额，不重复上卷）
+        if not (a.is_leaf or a.id in own):
             continue
         d, c = L._entry_sums(db, [a.id], period=period)
         net = L.r2(d - c)
         if abs(net) < 0.005:
             continue
+        nonleaf = not a.is_leaf
         # 结平方向按余额方向（允许费用科目贷方余额如利息收入/汇兑损益）
         if net > 0:
-            lines.append(_line(a.code, a.name, "结转本期损益", credit=net))
+            lines.append(_line(a.code, a.name, "结转本期损益", credit=net, nonleaf=nonleaf))
         else:
-            lines.append(_line(a.code, a.name, "结转本期损益", debit=L.r2(-net)))
+            lines.append(_line(a.code, a.name, "结转本期损益", debit=L.r2(-net),
+                               nonleaf=nonleaf))
         info_lines.append({"account_code": a.code, "account_name": a.name,
                            "direction": "income" if a.category == "income" else "expense",
-                           "amount": abs(net)})
+                           "amount": abs(net), "is_leaf": bool(a.is_leaf)})
         if a.category == "income":
             total_income = L.r2(total_income - net)
         else:
@@ -875,10 +906,19 @@ def execute(kind: str, db: Session, period: str, amount=None, extra: dict = None
     if p.get("skip"):
         raise ValueError(p["skip"])
     entries = []
+    allow_nonleaf = False
     for ln in p["lines"]:
-        acc = resolve_account(db, ln["code"], name=ln.get("name"),
-                              direction="C" if ln.get("credit") else "D",
-                              category=_category_of(ln["code"], bool(ln.get("credit"))))
+        if ln.get("nonleaf"):
+            # 非末级科目自身有余额（先记账、后在其下新增明细）：直接记回该科目，
+            # 不能再 resolve 成新建明细科目，否则余额永远结不平
+            acc = L.account_by_code(db, ln["code"])
+            if not acc:
+                raise ValueError(f"科目不存在：{ln['code']}")
+            allow_nonleaf = True
+        else:
+            acc = resolve_account(db, ln["code"], name=ln.get("name"),
+                                  direction="C" if ln.get("credit") else "D",
+                                  category=_category_of(ln["code"], bool(ln.get("credit"))))
         e = {"account_id": acc.id, "summary": summary or ln.get("summary") or "",
              "debit": ln["debit"], "credit": ln["credit"]}
         if kind == "exchange":
@@ -886,7 +926,8 @@ def execute(kind: str, db: Session, period: str, amount=None, extra: dict = None
             e["exchange_rate"] = 1
         entries.append(e)
     return _mk(db, kind, period, _month_date(period), entries,
-               summary or p.get("note") or KIND_NAMES.get(kind, kind))
+               summary or p.get("note") or KIND_NAMES.get(kind, kind),
+               allow_nonleaf=allow_nonleaf)
 
 
 def do_sales_cost(db, period, amount: float, summary: str = "结转本月销售成本"):

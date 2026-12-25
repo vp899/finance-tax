@@ -388,6 +388,48 @@ check("识别后冲销凭证指向原凭证", st == 200 and ra1d["reverse_of_id"
 st, rr2 = api("POST", "/api/vouchers/detect-reversals")
 check("重复识别幂等", st == 200 and rr2["marked"] == 0, f"st={st} {rr2}")
 
+print("== 16. 多笔计提工资 × 结转本期损益（独立账套 / 2060 年） ==")
+# 同一期间多笔计提工资时：上期金额要合计、结转本期损益要按合计结转，
+# 且父科目（非末级）自身发生额也要结平，否则利润表与本年利润对不上、期末结不了账
+BQ = "book_id=e2e_ms"
+st, _ = api("DELETE", "/api/booksets/e2e_ms")
+st, bk = api("POST", "/api/booksets", {"id": "e2e_ms", "name": "多笔工资结转",
+                                      "opening_year": "2060"})
+check("建账套（多笔工资）", st == 200, f"st={st} {bk}")
+st, acc2 = api("GET", f"/api/accounts?{BQ}")
+acc2_id = {a["code"]: a["id"] for a in acc2}
+st, _ = api("PUT", f"/api/accounts/openings/save?{BQ}", {"year": "2060", "rows": [
+    {"account_id": acc2_id["1002"], "debit": 200000},
+    {"account_id": acc2_id["3001"], "credit": 200000}]})
+eq("多笔工资账套期初", st, 200)
+st, _ = api("POST", f"/api/vouchers?{BQ}", {"date": "2060-01-06", "entries": [
+    {"account_id": acc2_id["1002"], "summary": "销售", "debit": 103000},
+    {"account_id": acc2_id["5001"], "summary": "销售", "credit": 100000},
+    {"account_id": acc2_id["222101"], "summary": "销售", "credit": 3000}]})
+eq("多笔工资账套业务凭证", st, 200)
+st1, s1 = api("POST", f"/api/carryover/salary?{BQ}", {"period": "2060-01", "amount": 4000})
+st2, s2 = api("POST", f"/api/carryover/salary?{BQ}", {"period": "2060-01", "amount": 6000})
+check("同期两笔计提工资各自成凭证",
+      st1 == 200 and st2 == 200 and s1["voucher_no"] != s2["voucher_no"],
+      f"{st1} {s1} {st2} {s2}")
+st, pv = api("GET", f"/api/carryover/preview/profit?period=2060-01&{BQ}")
+eq("结转损益预览：费用合计 10000", (st, pv.get("total_expense")), (200, 10000.0))
+eq("结转损益预览：净利润 90000", pv.get("net_profit"), 90000.0)
+st, pf = api("POST", f"/api/carryover/profit?{BQ}", {"period": "2060-01"})
+check("多笔工资结转本期损益成功", st == 200 and pf["amount"] == 100000, f"st={st} {pf}")
+st, glm0 = api("GET", f"/api/books/balance-table?period=2060-01&{BQ}")
+row3103 = next(r for r in glm0["rows"] if r["code"] == "3103")
+eq("本年利润贷方 90000", row3103["closing_credit"], 90000.0)
+st, inc0 = api("GET", f"/api/reports/income?period=2060-01&mode=month&{BQ}")
+im0 = {r["name"].strip(): r for r in inc0["rows"]}
+eq("利润表净利润 90000", im0["四、净利润（净亏损以“-”号填列）"]["current"], 90000.0)
+st, bsm0 = api("GET", f"/api/reports/balance-sheet?period=2060-01&{BQ}")
+eq("多笔工资资产负债表平衡", (st, bsm0.get("balanced")), (200, True))
+st, pvs = api("GET", f"/api/carryover/preview/salary?period=2060-02&{BQ}")
+eq("下期按上期金额 = 两笔合计 10000", pvs.get("suggested_amount"), 10000.0)
+st, pv2 = api("GET", f"/api/carryover/preview/salary?period=2060-03&{BQ}")
+eq("再下期仍取最近期间合计", pv2.get("suggested_amount"), 10000.0)
+
 print("\n" + "=" * 50)
 print(f"通过 {PASS} 项，失败 {FAIL} 项")
 if failures:
