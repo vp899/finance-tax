@@ -495,6 +495,38 @@ st, rsc = api("POST", f"/api/vouchers/detect-carryover?{BP}")
 check("重新识别结转幂等（无新增/无纠正）",
       st == 200 and rsc["corrected"] == 0, f"st={st} {rsc}")
 
+print("== 18. 利润表季报口径（独立账套 / 2062 年） ==")
+# 季报曾把「本季金额」算成季度最后一个月、「本年累计」算成本季累计，
+# quarter 字段又反过来取本年累计 —— 只在一季度蒙对，二季度起全错。
+BQ = "book_id=e2e_qr"
+st, _ = api("DELETE", "/api/booksets/e2e_qr")
+st, bkq = api("POST", "/api/booksets", {"id": "e2e_qr", "name": "利润表季报",
+                                        "opening_year": "2062"})
+check("建账套（利润表季报）", st == 200, f"st={st} {bkq}")
+st, accq = api("GET", f"/api/accounts?{BQ}")
+accq_id = {a["code"]: a["id"] for a in accq}
+st, _ = api("PUT", f"/api/accounts/openings/save?{BQ}", {"year": "2062", "rows": [
+    {"account_id": accq_id["1002"], "debit": 300000},
+    {"account_id": accq_id["3001"], "credit": 300000}]})
+eq("季报账套期初", st, 200)
+for _i, _m in enumerate(["01", "02", "03", "04", "05", "06"], 1):
+    _amt = _i * 1000
+    st, _ = api("POST", f"/api/vouchers?{BQ}", {"date": f"2062-{_m}-15", "vtype": "记", "entries": [
+        {"account_id": accq_id["1002"], "summary": "收款", "debit": _amt, "credit": 0},
+        {"account_id": accq_id["5001"], "summary": "收入", "debit": 0, "credit": _amt}]})
+    eq(f"{_m} 月收入凭证 {_amt}", st, 200)
+st, incq2 = api("GET", f"/api/reports/income?period=2062-06&mode=quarter&{BQ}")
+q2map = {r["name"].strip(): r for r in incq2["rows"]}
+eq("二季度本季金额 = 4–6 月合计 15000", q2map["一、营业收入"]["current"], 15000.0)
+eq("二季度本年累计 = 1–6 月合计 21000", q2map["一、营业收入"]["ytd"], 21000.0)
+eq("quarter 字段 = 本季 15000", q2map["一、营业收入"]["quarter"], 15000.0)
+eq("季报期间起止 04–06",
+   (incq2["from_period"], incq2["to_period"]), ("2062-04", "2062-06"))
+st, inm = api("GET", f"/api/reports/income?period=2062-05&mode=quarter&{BQ}")
+nmap = {r["name"].strip(): r for r in inm["rows"]}
+eq("季度中间月份本季 = 4–5 月 9000", nmap["一、营业收入"]["current"], 9000.0)
+eq("季度中间月份累计 = 1–5 月 15000", nmap["一、营业收入"]["ytd"], 15000.0)
+
 print("\n" + "=" * 50)
 print(f"通过 {PASS} 项，失败 {FAIL} 项")
 if failures:

@@ -1,3 +1,6 @@
+# 默认账套数据库与账套注册表（含导入的凭证数据、公司/账套名，不进代码库）
+backend/data/finance.db
+backend/data/books.json
 frontend/node_modules
 *.pyc
 frontend/.next

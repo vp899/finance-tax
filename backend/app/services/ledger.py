@@ -463,8 +463,18 @@ def undistributed_profit(db: Session, to_period: str = None, before_period: str 
 
 def _leaf_sum(db: Session, predicate, to_period=None, from_period=None,
               exclude_kind=None) -> float:
+    """口径同 pl_net_total：末级科目 + 历史上被直接记账/录入期初的非末级科目，
+    只计各科目自身发生额（不上卷、不重复）。
+
+    非末级损益科目自身也可能有发生额（工资先记在子科目、之后才新增下级；
+    其它系统导入的凭证直接记在上级科目），漏掉这部分会让营业收入/营业成本
+    比账簿少算，利润表与“本年利润”对不上。
+    """
+    own = _accounts_with_own_data(db)
     total = 0.0
-    for a in db.query(Account).filter(Account.is_leaf == 1).all():
+    for a in db.query(Account).all():
+        if not (a.is_leaf or a.id in own):
+            continue
         if predicate(a):
             if from_period is not None:
                 d, c = _entry_sums(db, [a.id], from_period=from_period,
@@ -560,36 +570,48 @@ def _build_income_rows(p: dict):
     return rows
 
 
+def quarter_start(period: str) -> str:
+    """period（YYYY-MM）所在季度的第一个月"""
+    q = (int(period[5:7]) - 1) // 3
+    return f"{period[:4]}-{q * 3 + 1:02d}"
+
+
 def income_statement(db: Session, period: str, mode: str = "month",
                      from_period: str = None, to_period: str = None):
     """利润表 / 利润表季报 / 区间利润表（剔除结转损益凭证，结转后仍显示真实成果）
 
-    mode=month   当期=本月，本年累计=年初至今
-    mode=quarter 当期=本季，本年累计=年初至今
+    mode=month   当期=本月，本年累计=年初至今，quarter=本季累计
+    mode=quarter 当期=本季（期初月至 period），本年累计=年初至今
     mode=range   当期=from_period..to_period 区间合计，本年累计=年初至 to_period
     """
     year = period[:4]
+    q_from = quarter_start(period)
     if mode == "range" and from_period and to_period:
-        cur_rows = _build_income_rows(
-            pl_components(db, from_period, to_period, exclude_kind="profit"))
-        from_p = f"{to_period[:4]}-01"
+        cur_from, cur_to = from_period, to_period
     elif mode == "quarter":
-        q = (int(period[5:7]) - 1) // 3 + 1
-        from_p = f"{year}-{(q - 1) * 3 + 1:02d}"
-        cur_rows = _build_income_rows(pl_components(db, period, period, exclude_kind="profit"))
+        cur_from, cur_to = q_from, period
     else:
-        from_p = f"{year}-01"
-        cur_rows = _build_income_rows(pl_components(db, period, period, exclude_kind="profit"))
+        cur_from, cur_to = period, period
+    # 本年累计恒从年初起算（季报的第二、三、四季度同样要从年初累计，
+    # 不能从本季首月起算，否则“本年累计”等于“本季”）
+    from_p = f"{year}-01"
+    cur_rows = _build_income_rows(pl_components(db, cur_from, cur_to,
+                                                exclude_kind="profit"))
     ytd_rows = _build_income_rows(pl_components(db, from_p, to_period or period,
                                                 exclude_kind="profit"))
-    seq_rows = cur_rows if mode == "range" else ytd_rows
+    # “本季/区间金额”列：区间=区间合计、季报=本季合计、月报=本季累计
+    if mode in ("range", "quarter"):
+        seq_rows = cur_rows
+    else:
+        seq_rows = _build_income_rows(pl_components(db, q_from, period,
+                                                    exclude_kind="profit"))
     rows = [{
         "name": c["name"],
         "current": c["value"], "ytd": y["value"], "quarter": s["value"],
         "type": c["type"],
     } for c, y, s in zip(cur_rows, ytd_rows, seq_rows)]
     return {"rows": rows, "period": period, "mode": mode,
-            "from_period": from_period or from_p, "to_period": to_period or period,
+            "from_period": cur_from, "to_period": cur_to,
             "net_profit_ytd": ytd_rows[-1]["value"]}
 
 
