@@ -212,6 +212,34 @@ function VoucherList() {
     }
   };
 
+  /* 识别结转：按分录结构 + 摘要识别结转类凭证，纠正以前年度损益调整被误标为结转本期损益 */
+  const detectCarryover = async () => {
+    setError("");
+    setInfo("");
+    try {
+      const r = await apiPost("/api/vouchers/detect-carryover");
+      const marked = r.marked || 0;
+      const corrected = r.corrected || 0;
+      if (!marked && !corrected) {
+        setInfo("未识别到新的结转凭证（利润表口径无需调整）");
+      } else {
+        setInfo(
+          [
+            marked ? `新识别结转凭证 ${marked} 张` : "",
+            corrected
+              ? `纠正 ${corrected} 张被误标为“结转本期损益”的以前年度损益调整凭证（利润表不再剔除）`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("；")
+        );
+      }
+      load();
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {error && <Alert onClose={() => setError("")}>{error}</Alert>}
@@ -249,6 +277,13 @@ function VoucherList() {
             title="按摘要中的【冲销 2023-02-28 记-011号凭证】引用识别冲销关系，原凭证标记【已红冲】"
           >
             识别冲销
+          </button>
+          <button
+            className="btn-ghost"
+            onClick={detectCarryover}
+            title="按分录结构/摘要识别结转类凭证；以前年度损益调整（不计入本期损益）不会被剔除出利润表"
+          >
+            识别结转
           </button>
           <a
             className="btn-ghost"

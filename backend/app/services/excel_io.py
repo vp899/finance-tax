@@ -345,6 +345,7 @@ def import_vouchers(db: Session, data: bytes):
     return {"created": created, "merged": merged, "skipped": skipped,
             "red_rows": red_rows, "zero_rows": zero_rows,
             "carryover_marked": sweep["marked"], "carryover_records": sweep["records"],
+            "carryover_corrected": sweep["corrected"],
             "reversed_marked": rev["marked"],
             "reverse_unmatched": rev["unmatched"][:20],
             "reverse_warnings": rev["warnings"][:20],

@@ -1098,6 +1098,12 @@ CARRYOVER_PATTERNS = [
 ]
 _CARRYOVER_RE = [(k, [_re.compile(p) for p in pats]) for k, pats in CARRYOVER_PATTERNS]
 
+# 否定式摘要：「不计入 2026 年度损益」「不影响本年损益」「不结转损益」……
+# 这类摘要说的是**不**进入当期损益（以前年度损益调整），绝不能识别成结转本期损益，
+# 否则利润表会把这张用来冲掉以前年度费用红字的凭证剔出去，本期费用瞬间变成大额负数。
+_NEGATED_PL_RE = _re.compile(
+    r"不(计入|进入|影响|结转|参与|涉及|通过|调整|列示)[^，。；]{0,14}损益")
+
 PROFIT_ACCOUNT_NAMES = ("本年利润",)
 RETAIN_ACCOUNT_NAMES = ("利润分配", "未分配利润")
 
@@ -1125,6 +1131,9 @@ def detect_carryover_kind(entry_account_ids, pl_ids, profit_ids, retain_ids) -> 
 
     - 损益类科目 ↔ 本年利润且无其它科目 → profit（结转本期损益）
     - 本年利润 ↔ 利润分配 且无其它科目 → retain_profit（结转未分配利润）
+    - 损益类科目 ↔ 利润分配（无本年利润）→ 以前年度损益调整，返回 ""：
+      这类凭证是把以前年度费用红字转入未分配利润，必须留在利润表里与红字互抵，
+      一旦按“结转本期损益”剔除，本期费用就会被红字冲成大额负数。
     """
     aids = set(entry_account_ids or [])
     if not aids:
@@ -1137,12 +1146,33 @@ def detect_carryover_kind(entry_account_ids, pl_ids, profit_ids, retain_ids) -> 
     return ""
 
 
+def is_prior_year_adjustment(entry_account_ids, pl_ids, profit_ids, retain_ids) -> bool:
+    """是否为「以前年度损益调整」结构：损益类科目 ↔ 利润分配，且没有本年利润"""
+    aids = set(entry_account_ids or [])
+    if not aids:
+        return False
+    others = aids - pl_ids - profit_ids - retain_ids
+    return bool(not others and (aids & pl_ids) and (aids & retain_ids)
+                and not (aids & profit_ids))
+
+
+# 导入识别时登记的结转记录备注前缀（纠正误判时据此判断“可否安全删除”）
+IMPORT_NOTE_PREFIX = "导入识别："
+
+
 def detect_carryover_kind_by_summary(summaries: list) -> str:
-    """按摘要关键词识别结转类型（仅用于导入凭证）"""
+    """按摘要关键词识别结转类型（仅用于导入凭证）
+
+    摘要里出现「不计入 / 不影响…损益」的否定说法时，一律不判为结转本期损益
+    （见 _NEGATED_PL_RE）：这类凭证是以前年度损益调整，必须留在利润表内。
+    """
     text = "；".join(s for s in (summaries or []) if s)
     if not text:
         return ""
+    negated = bool(_NEGATED_PL_RE.search(text))
     for kind, regs in _CARRYOVER_RE:
+        if kind == "profit" and negated:
+            continue
         if any(r.search(text) for r in regs):
             return kind
     return ""
@@ -1153,17 +1183,37 @@ def sweep_carryover(db: Session) -> dict:
 
     - 结构识别（结转本期损益 / 结转未分配利润）对全部未标记的正式凭证生效：
       利润表/所得税计提/结账检查依赖该标记，否则结转损益凭证会被重复计入损益。
-    - 摘要关键词识别仅对导入（source=import）的凭证生效，避免手工业务凭证被误判。
+    - 「以前年度损益调整」（损益类 ↔ 利润分配、无本年利润）不参与任何识别：
+      它需要留在利润表内与以前年度费用红字互抵，剔出去会把本期费用算成大额负数。
+    - 摘要关键词识别仅对导入（source=import）的凭证生效，避免手工业务凭证被误判；
+      摘要写明「不计入…损益」的否定说法不会被判成结转本期损益。
+    - 已错标的历史数据（导入后被摘要关键词误判）在扫描时自动纠正：清除标记并删除
+      当时随导入登记的结转记录，利润表/结账检查随即可按正确口径计算。
     - 已有结转记录的凭证不重复登记。
     """
     pl_ids, profit_ids, retain_ids = _carryover_id_sets(db)
-    marked, records, kinds = 0, 0, {}
-    existing_rec = {r.voucher_id for r in db.query(CarryoverRecord).all()}
+    marked, records, kinds, corrected = 0, 0, {}, 0
+    existing_rec = {r.voucher_id: r for r in db.query(CarryoverRecord).all()}
+    # 1) 纠正：以前年度损益调整被误标成「结转本期损益」
+    for v in (db.query(Voucher)
+              .filter(Voucher.status == "posted",
+                      Voucher.carryover_kind == "profit").all()):
+        aids = [e.account_id for e in v.entries]
+        if not is_prior_year_adjustment(aids, pl_ids, profit_ids, retain_ids):
+            continue
+        v.carryover_kind = None
+        rec = existing_rec.pop(v.id, None)
+        if rec is not None and (rec.note or "").startswith(IMPORT_NOTE_PREFIX):
+            db.delete(rec)  # 随导入自动登记的记录一并撤掉，月份状态不再显示“已结转”
+        corrected += 1
+    # 2) 识别：未标记的正式凭证
     vouchers = (db.query(Voucher)
                 .filter(Voucher.status == "posted", Voucher.carryover_kind.is_(None))
                 .order_by(Voucher.date, Voucher.id).all())
     for v in vouchers:
         aids = [e.account_id for e in v.entries]
+        if is_prior_year_adjustment(aids, pl_ids, profit_ids, retain_ids):
+            continue
         summaries = [e.summary for e in v.entries] + ([v.remark] if v.remark else [])
         kind = detect_carryover_kind(aids, pl_ids, profit_ids, retain_ids)
         if not kind and v.source == "import":
@@ -1177,11 +1227,11 @@ def sweep_carryover(db: Session) -> dict:
             db.add(CarryoverRecord(
                 kind=kind, period=v.period, voucher_id=v.id,
                 amount=L.r2(sum(e.debit for e in v.entries)),
-                created_at=V.now_str(), note=f"导入识别：{KIND_NAMES.get(kind, kind)}"))
-            existing_rec.add(v.id)
+                created_at=V.now_str(), note=f"{IMPORT_NOTE_PREFIX}{KIND_NAMES.get(kind, kind)}"))
+            existing_rec[v.id] = None
             records += 1
     db.flush()
-    return {"marked": marked, "records": records, "kinds": kinds}
+    return {"marked": marked, "records": records, "kinds": kinds, "corrected": corrected}
 
 
 # ---------- 结账 / 反结账 ----------

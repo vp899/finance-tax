@@ -41,6 +41,9 @@ export default function DataPage() {
           (r.reverse_unmatched?.length
             ? `；${r.reverse_unmatched.length} 张冲销凭证未找到被冲销凭证`
             : "") +
+          (r.carryover_corrected
+            ? `；纠正 ${r.carryover_corrected} 张误标的以前年度损益调整凭证（利润表不再剔除）`
+            : "") +
           (r.errors?.length ? `；跳过 ${r.errors.length} 条问题数据：${r.errors.slice(0, 3).join("；")}` : ""),
       });
     } catch (e) {

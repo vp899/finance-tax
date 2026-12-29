@@ -102,6 +102,23 @@ def detect_reversals(db: Session = Depends(get_db)):
     return res
 
 
+@router.post("/detect-carryover")
+def detect_carryover(db: Session = Depends(get_db)):
+    """重新识别结转类凭证（按分录结构 + 摘要关键词；幂等）
+
+    用途：
+    - 导入其它系统的凭证后补上「结转本期损益 / 结转未分配利润」标记，利润表才不会
+      把结转凭证重复计入损益；
+    - 纠正历史误判——以前年度损益调整凭证（损益类 ↔ 利润分配、摘要写“不计入…损益”）
+      曾被当成结转本期损益剔出利润表，导致本期费用被以前年度费用红字冲成大额负数。
+      本接口会清除误标并撤掉随导入自动登记的结转记录，利润表随之恢复正确口径。
+    """
+    from ..services import carryover as C
+    res = C.sweep_carryover(db)
+    db.commit()
+    return res
+
+
 @router.get("/summary")
 def summary(from_period: str, to_period: str, db: Session = Depends(get_db)):
     """凭证汇总表"""

@@ -430,6 +430,71 @@ eq("下期按上期金额 = 两笔合计 10000", pvs.get("suggested_amount"), 10
 st, pv2 = api("GET", f"/api/carryover/preview/salary?period=2060-03&{BQ}")
 eq("再下期仍取最近期间合计", pv2.get("suggested_amount"), 10000.0)
 
+print("== 17. 以前年度损益调整 × 利润表（独立账套 / 2061 年） ==")
+# 其它系统导入的账里，「结转冲销以前年度费用凭证形成的贷方，不计入本年损益」这类
+# 以前年度损益调整凭证（损益类 ↔ 未分配利润）曾按摘要关键词被当成「结转本期损益」
+# 从利润表整张剔除，而它的对手方红字冲销仍留在损益里 → 本期费用变成大额负数。
+BP = "book_id=e2e_py"
+st, _ = api("DELETE", "/api/booksets/e2e_py")
+st, bkp = api("POST", "/api/booksets", {"id": "e2e_py", "name": "以前年度损益调整",
+                                       "opening_year": "2061"})
+check("建账套（以前年度损益调整）", st == 200, f"st={st} {bkp}")
+st, accp = api("GET", f"/api/accounts?{BP}")
+accp_id = {a["code"]: a["id"] for a in accp}
+st, _ = api("PUT", f"/api/accounts/openings/save?{BP}", {"year": "2061", "rows": [
+    {"account_id": accp_id["1002"], "debit": 200000},
+    {"account_id": accp_id["3001"], "credit": 200000}]})
+eq("以前年度损益调整账套期初", st, 200)
+pysum = "结转 9 月冲销 2019–2020 年费用凭证形成的贷方，不计入 2061 年度损益"
+wb = Workbook()
+ws = wb.active
+ws.append(["凭证类别", "凭证号", "凭证日期", "附单据数", "摘要", "科目编码", "科目名称",
+           "借方金额", "贷方金额"]
+          + [""] * 17 + ["币种", "汇率", "制单人", "审核人"])
+def _py_row(no, summary, code, name, debit, credit):
+    return (["记", no, "2061-09-30", 1, summary, code, name, debit, credit]
+            + [""] * 17 + ["CNY", 1, "测试制单", "测试审核"])
+ws.append(_py_row("001", "提现收入", "1002", "银行存款", 10000, 0))
+ws.append(_py_row("001", "提现收入", "5001", "主营业务收入", 0, 10000))
+ws.append(_py_row("002", "计提 2061 9月份工资", "560201", "管理费用_管理人员职工薪酬", 4500, 0))
+ws.append(_py_row("002", "计提 2061 9月份工资", "221101", "应付职工薪酬_应付职工工资", 0, 4500))
+ws.append(_py_row("003", "冲销 2020 年计提工资", "221101", "应付职工薪酬_应付职工工资", 20000, 0))
+ws.append(_py_row("003", "冲销 2020 年计提工资", "560201", "管理费用_管理人员职工薪酬", 0, 20000))
+ws.append(_py_row("004", pysum, "560201", "管理费用_管理人员职工薪酬", 20000, 0))
+ws.append(_py_row("004", pysum, "3104", "利润分配", 0, 20000))
+buf = io.BytesIO()
+wb.save(buf)
+buf.seek(0)
+boundary = "----pyboundary7"
+body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+        f"filename=\"prior_year.xlsx\"\r\nContent-Type: "
+        f"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n").encode() \
+    + buf.read() + f"\r\n--{boundary}--\r\n".encode()
+req = urllib.request.Request(BASE + "/api/data/import/vouchers?" + BP, data=body, method="POST")
+req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+with urllib.request.urlopen(req) as r:
+    impy = json.loads(r.read())
+check("导入含以前年度损益调整的凭证", r.status == 200 and impy["created"] == 4, str(impy)[:200])
+check("导入时未把以前年度损益调整当作结转本期损益",
+      impy.get("carryover_corrected") == 0, str(impy)[:200])
+st, incp = api("GET", f"/api/reports/income?period=2061-09&mode=month&{BP}")
+imp_ = {r["name"].strip(): r for r in incp["rows"]}
+eq("本年管理费用只含本期计提工资", imp_["管理费用"]["current"], 4500.0)
+eq("本年净利润为本期真实成果", imp_["四、净利润（净亏损以“-”号填列）"]["current"], 5500.0)
+st, _ = api("POST", f"/api/carryover/profit?{BP}", {"period": "2061-09"})
+st, bt7 = api("GET", f"/api/books/balance-table?period=2061-09&{BP}")
+r3103 = next(r for r in bt7["rows"] if r["code"] == "3103")
+eq("结转后本年利润 = 利润表净利润",
+   round((r3103["closing_credit"] or 0) - (r3103["closing_debit"] or 0), 2), 5500.0)
+st, bsp = api("GET", f"/api/reports/balance-sheet?period=2061-09&{BP}")
+eq("以前年度损益调整账套报表平衡", (st, bsp.get("balanced")), (200, True))
+bp = {r["name"]: r for r in bsp["rows"]}
+eq("未分配利润变动 = 净利润 + 以前年度损益调整",
+   round(bp["未分配利润"]["ending"] - bp["未分配利润"]["beginning"], 2), 25500.0)
+st, rsc = api("POST", f"/api/vouchers/detect-carryover?{BP}")
+check("重新识别结转幂等（无新增/无纠正）",
+      st == 200 and rsc["corrected"] == 0, f"st={st} {rsc}")
+
 print("\n" + "=" * 50)
 print(f"通过 {PASS} 项，失败 {FAIL} 项")
 if failures:

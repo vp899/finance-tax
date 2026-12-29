@@ -563,6 +563,7 @@ def import_detail_ledger(db: Session, data: bytes, opening_year: str = None) -> 
         "red_rows": red_rows,
         "carryover_marked": sweep["marked"],
         "carryover_records": sweep["records"],
+        "carryover_corrected": sweep["corrected"],
         "reversed_marked": rev["marked"],
         "reverse_unmatched": rev["unmatched"][:20],
         "reverse_warnings": rev["warnings"][:20],
