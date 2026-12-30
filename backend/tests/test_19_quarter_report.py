@@ -216,7 +216,10 @@ class TestQuarterAfterCarryover:
 
 
 class TestQuarterExport:
-    """导出的标准利润表：本年累计 + 四个季度列，季度列与接口季报一致"""
+    """导出的标准利润表：项目 | 行次 | 本年累计 + 四个季度列，季度列与接口季报一致
+
+    V27 起表样统一为 7 栏（增加“行次”），且当前季度之后的季度列留空（不再填 0）。
+    """
 
     def test_导出季度列与季报接口一致(self):
         raw = api("GET", p("/api/reports/export/income?period=2051-06&mode=quarter"),
@@ -224,7 +227,8 @@ class TestQuarterExport:
         wb = load_workbook(io.BytesIO(raw))
         ws = wb.active
         headers = [c.value for c in ws[1]]
-        assert headers == ["项目", "本年累计", "第一季度", "第二季度", "第三季度", "第四季度"]
+        assert headers == ["项目", "行次", "本年累计", "第一季度", "第二季度",
+                           "第三季度", "第四季度"]
         col = {h: i for i, h in enumerate(headers)}
         target = None
         for r in ws.iter_rows(min_row=2):
@@ -232,11 +236,13 @@ class TestQuarterExport:
                 target = r
                 break
         assert target is not None
+        assert target[col["行次"]].value == 1
         assert target[col["本年累计"]].value == 210000
         assert target[col["第一季度"]].value == 60000
         assert target[col["第二季度"]].value == 150000
-        assert target[col["第三季度"]].value == 0
-        assert target[col["第四季度"]].value == 0
+        # 二季度为当前季度，三季度（n+1）起留空
+        assert target[col["第三季度"]].value in (None, "")
+        assert target[col["第四季度"]].value in (None, "")
 
 
 class TestNonLeafRevenue:

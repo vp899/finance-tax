@@ -25,9 +25,9 @@ export default function ReportsPage() {
       <Tabs tabs={TABS} active={tab} onChange={setTab} />
       {tab === "bs" && <BalanceSheet />}
       {tab === "is" && <Income mode="month" title="利润表" />}
-      {tab === "isq" && <Income mode="quarter" title="利润表季报" />}
-      {tab === "cf" && <Cashflow quarter={false} />}
-      {tab === "cfq" && <Cashflow quarter={true} />}
+      {tab === "isq" && <QuarterReport kind="income" title="利润表季报" />}
+      {tab === "cf" && <Cashflow />}
+      {tab === "cfq" && <QuarterReport kind="cashflow" title="现金流量表季报" />}
     </div>
   );
 }
@@ -174,75 +174,121 @@ function Income({ mode, title }) {
   );
 }
 
-function Cashflow({ quarter }) {
+/* 标准表样表格：项目 | 行次 | 金额栏（空季度显示“—”） */
+function StdTable({ data }) {
+  if (!data) return null;
+  if (!data.rows?.length) return <Empty />;
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full">
+        <thead>
+          <tr>
+            <th className="th">项目</th>
+            <th className="th w-16 text-center">行次</th>
+            {data.columns.slice(2).map((h) => (
+              <th key={h} className="th text-right">{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {data.rows.map((r) => (
+            <tr
+              key={`${r.line_no}-${r.name}`}
+              className={`${r.type === "head" || r.type === "calc" ? "bg-slate-50" : ""} hover:bg-slate-50`}
+            >
+              <td className={`td whitespace-pre ${r.bold ? "font-semibold" : ""}`}>{r.name}</td>
+              <td className="td text-center text-slate-500">{r.line_no}</td>
+              {r.cells.map((v, i) => (
+                <td key={i} className={`td-num ${r.bold ? "font-semibold" : ""}`}>
+                  {r.type === "head" ? "" : <Money v={v} dim={!r.bold} />}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/* 现金流量表：项目 | 行次 | 本月金额 | 本年累计金额 */
+function Cashflow() {
   const [range, setRange] = useState(defaultRange());
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
 
-  const bounds = useCallback(() => {
-    if (range.mode === "year") return { from: `${range.year}-01`, to: `${range.year}-12` };
-    if (range.mode === "range") return { from: range.from, to: range.to };
-    const period = range.month;
-    const y = period.slice(0, 4);
-    if (quarter) {
-      const q = Math.floor((Number(period.slice(5, 7)) - 1) / 3);
-      return { from: `${y}-${String(q * 3 + 1).padStart(2, "0")}`, to: period };
-    }
-    return { from: `${y}-01`, to: period };
-  }, [range, quarter]);
+  const qs = useCallback(() => {
+    if (range.mode === "year") return `year=${range.year}`;
+    if (range.mode === "range") return `from_period=${range.from}&to_period=${range.to}`;
+    return `period=${range.month}`;
+  }, [range]);
 
   const load = useCallback(() => {
     setError("");
-    const { from, to } = bounds();
-    apiGet(`/api/reports/cashflow?from_period=${from}&to_period=${to}`)
+    apiGet(`/api/reports/cashflow-table?${qs()}`)
       .then(setData)
       .catch((e) => setError(e.message));
-  }, [bounds]);
+  }, [qs]);
   useEffect(load, [load]);
 
-  const { from, to } = bounds();
   return (
     <div className="card">
       <Bar>
         <PeriodRange value={range} onChange={setRange} />
         <button className="btn-ghost" onClick={load}>生成报表</button>
-        <span className="text-xs text-slate-400">区间 {from} 至 {to}</span>
+        <span className="text-xs text-slate-400">
+          {data ? `区间 ${data.from_period} 至 ${data.to_period}` : ""}
+        </span>
         {data && (
           <Badge color={data.balanced ? "green" : "red"}>
             {data.balanced ? "✓ 与账面现金一致" : `期末差异 ${fmtMoney(data.difference ?? 0)}`}
           </Badge>
         )}
-        {data && !data.balanced && (
-          <span className="text-xs text-slate-500">
-            表内期末 {fmtMoney(data.rows?.find((r) => r.name === "期末现金及现金等价物余额")?.amount)}
-            　·　账面现金 {fmtMoney(data.book_ending_cash)}
-          </span>
-        )}
         <div className="flex-1" />
-        <a className="btn-ghost" href={downloadUrl(`/api/reports/export/cashflow?from_period=${from}&to_period=${to}`)}>
+        <a className="btn-ghost" href={downloadUrl(`/api/reports/export/cashflow?${qs()}`)}>
           导出 Excel
         </a>
       </Bar>
       {error && <div className="p-4"><Alert onClose={() => setError("")}>{error}</Alert></div>}
-      <div className="overflow-x-auto">
-        <table className="w-full">
-          <thead>
-            <tr>
-              <th className="th">项目</th>
-              <th className="th text-right">金额</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data?.rows?.map((r) => (
-              <tr key={r.name} className={r.type !== "line" ? "bg-slate-50 font-semibold" : "hover:bg-slate-50"}>
-                <td className="td">{r.name}</td>
-                <td className="td-num"><Money v={r.amount} dim={r.type === "line"} /></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {!data?.rows?.length && <Empty />}
-      </div>
+      <StdTable data={data} />
+    </div>
+  );
+}
+
+/* 季报（利润表季报 / 现金流量表季报）：项目 | 行次 | 本年累计 | 第一季度..第四季度 */
+function QuarterReport({ kind, title }) {
+  const [range, setRange] = useState(defaultRange());
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const { tp } = rangeFromTo(range);
+  // 本年累计到所选期间；季度列按该期间所在季度，n+1 季度起留空
+  const period = range.mode === "month" ? range.month : tp;
+  const base = kind === "income" ? "/api/reports/income-quarter" : "/api/reports/cashflow-quarter";
+
+  const load = useCallback(() => {
+    setError("");
+    apiGet(`${base}?period=${period}`)
+      .then(setData)
+      .catch((e) => setError(e.message));
+  }, [base, period]);
+  useEffect(load, [load]);
+
+  return (
+    <div className="card">
+      <Bar>
+        <PeriodRange value={range} onChange={setRange} />
+        <button className="btn-ghost" onClick={load}>生成报表</button>
+        <span className="text-xs text-slate-400">
+          {title} · 期间 {period}
+          {data ? ` · 当前第 ${data.current_quarter} 季度，第 ${data.current_quarter + 1} 季度起留空` : ""}
+        </span>
+        <div className="flex-1" />
+        <a className="btn-ghost" href={downloadUrl(`/api/reports/export/${base.split("/").pop()}?period=${period}`)}>
+          导出 Excel
+        </a>
+      </Bar>
+      {error && <div className="p-4"><Alert onClose={() => setError("")}>{error}</Alert></div>}
+      <StdTable data={data} />
     </div>
   );
 }

@@ -1,8 +1,14 @@
-"""标准报表 Excel 导出（小企业会计准则表样，行名与财政部表样一致）
+"""标准报表表样（小企业会计准则，行名与财政部表样一致）
+
+屏幕表格与 Excel 导出共用同一套表样与金额口径（`*_table` 出数据，`export_*` 出文件）：
 
 - 利润表：项目 | 本年累计 | 第一季度 | 第二季度 | 第三季度 | 第四季度
-- 现金流量表：项目 | 行次 | 本月金额 | 本年累计金额
+- 利润表季报：项目 | 行次 | 本年累计 | 第一季度 | 第二季度 | 第三季度 | 第四季度（7 栏）
+- 现金流量表：项目 | 行次 | 本月金额 | 本年累计金额（4 栏）
+- 现金流量表季报：项目 | 行次 | 本年累计 | 第一季度 | 第二季度 | 第三季度 | 第四季度（7 栏）
 - 资产负债表：资产（期末/年初）| 负债和所有者权益（期末/年初）双栏
+
+季度列口径：所选月份所在季度为第 n 季度，n+1 及以后的季度列一律留空（未发生的期间不填 0）。
 """
 import io
 
@@ -39,6 +45,27 @@ def _put(ws, row, col, value, bold=False, money=False, center=False):
     if center:
         c.alignment = Alignment(horizontal="center")
     return c
+
+
+def _table_to_xlsx(table: dict, sheet_title: str) -> io.BytesIO:
+    """把 *_table() 的表格数据写成 Excel（与屏幕表样逐栏一致）"""
+    headers = table["columns"]
+    wb = Workbook()
+    ws = wb.active
+    for i, h in enumerate(headers, 1):
+        c = _put(ws, 1, i, h, bold=True, center=True)
+        c.fill = HEADER_FILL
+    r = 2
+    for row in table["rows"]:
+        bold = row["bold"]
+        _put(ws, r, 1, row["name"], bold=bold)
+        _put(ws, r, 2, row["line_no"], center=True)
+        for ci, v in enumerate(row["cells"], 3):
+            blank = v is None
+            _put(ws, r, ci, "" if blank else v, bold=bold, money=not blank)
+        r += 1
+    widths = [52, 8] + [18] * (len(headers) - 2)
+    return _finish(wb, sheet_title, widths)
 
 
 # ---------------- 利润表（标准表样） ----------------
@@ -144,28 +171,68 @@ def _income_values(db, from_p, to_p):
     return vals
 
 
-def export_income_standard(db, year: str) -> io.BytesIO:
-    """利润表：本年累计 + 四个季度列"""
-    wb = Workbook()
-    ws = wb.active
-    headers = ["项目", "本年累计", "第一季度", "第二季度", "第三季度", "第四季度"]
-    for i, h in enumerate(headers, 1):
-        c = _put(ws, 1, i, h, bold=True, center=True)
-        c.fill = HEADER_FILL
-    qnames = ["第一季度", "第二季度", "第三季度", "第四季度"]
-    cols = [("本年累计", f"{year}-01", f"{year}-12")]
-    for q in range(4):
-        cols.append((qnames[q], f"{year}-{q * 3 + 1:02d}", f"{year}-{q * 3 + 3:02d}"))
-    data = {label: _income_values(db, f, t) for label, f, t in cols}
+def export_income_standard(db, period: str) -> io.BytesIO:
+    """利润表（标准表样）：本年累计 + 四个季度列（月报/季报导出同一表样）"""
+    table = income_quarter_table(db, period)
+    return _table_to_xlsx(table, "利润表")
 
-    r = 2
-    for name, _spec in INCOME_ROWS:
-        bold = name in INCOME_MAIN_NAMES or name in INCOME_CALC_NAMES
-        _put(ws, r, 1, name, bold=bold)
-        for ci, (label, _f, _t) in enumerate(cols, 2):
-            _put(ws, r, ci, data[label][name], bold=bold, money=True)
-        r += 1
-    return _finish(wb, "利润表", [48, 16, 16, 16, 16, 16])
+
+# ---------------- 利润表季报（7 栏） ----------------
+
+QNAMES = ["第一季度", "第二季度", "第三季度", "第四季度"]
+
+
+def quarter_no(period: str) -> int:
+    """period（YYYY-MM）所在季度：1..4"""
+    return (int(period[5:7]) - 1) // 3 + 1
+
+
+def _quarter_spans(year: str, period: str):
+    """四个季度列各自的起止期间：[(第一季度, 01, 03), ...]
+
+    - 已过完的季度：整季（季初..季末）；
+    - 当前季度：季初..所选月份（与季报“本季金额”口径一致，不与次年月份重复计入）；
+    - n+1 及以后的季度：None（未发生，留空）。
+    """
+    q_cur = quarter_no(period)
+    spans = []
+    for q in range(4):
+        label = QNAMES[q]
+        q_from, q_to = f"{year}-{q * 3 + 1:02d}", f"{year}-{q * 3 + 3:02d}"
+        if q + 1 > q_cur:
+            spans.append((label, None, None))
+        elif q + 1 == q_cur:
+            spans.append((label, q_from, period))
+        else:
+            spans.append((label, q_from, q_to))
+    return spans
+
+
+def income_quarter_table(db, period: str) -> dict:
+    """利润表季报：项目 | 行次 | 本年累计 | 第一季度 | 第二季度 | 第三季度 | 第四季度
+
+    - 本年累计：年初至所选月份；
+    - 各季度列：已过完的季度取整季、当前季度取季初至所选月份；
+      所选月份所在季度为 n，n+1 及以后的季度留空（None）。
+    """
+    year = period[:4]
+    q_cur = quarter_no(period)
+    cols = [("本年累计", f"{year}-01", period)] + _quarter_spans(year, period)
+    data = {label: (_income_values(db, f, t) if f else None) for label, f, t in cols}
+
+    rows = []
+    for line_no, (name, _spec) in enumerate(INCOME_ROWS, 1):
+        cells = []
+        for label, _f, _t in cols:
+            cells.append(None if data[label] is None else data[label][name])
+        rows.append({
+            "name": name, "line_no": line_no, "cells": cells,
+            "type": "calc" if name in INCOME_CALC_NAMES else "line",
+            "bold": name in INCOME_MAIN_NAMES or name in INCOME_CALC_NAMES,
+        })
+    return {"title": "利润表", "period": period, "year": year,
+            "current_quarter": q_cur, "columns": ["项目", "行次"] + [c[0] for c in cols],
+            "rows": rows, "net_profit_ytd": data["本年累计"][INCOME_ROWS[-1][0]]}
 
 
 # ---------------- 现金流量表（标准表样） ----------------
@@ -286,28 +353,76 @@ def _cashflow_values(db, from_p, to_p):
     return vals
 
 
-def export_cashflow_standard(db, period: str) -> io.BytesIO:
-    """现金流量表：本月金额 + 本年累计金额"""
-    year = period[:4]
-    wb = Workbook()
-    ws = wb.active
-    headers = ["项目", "行次", "本月金额", "本年累计金额"]
-    for i, h in enumerate(headers, 1):
-        c = _put(ws, 1, i, h, bold=True, center=True)
-        c.fill = HEADER_FILL
-    month_vals = _cashflow_values(db, period, period)
-    ytd_vals = _cashflow_values(db, f"{year}-01", period)
+def export_cashflow_standard(db, from_period: str, to_period: str) -> io.BytesIO:
+    """现金流量表（标准表样）：本月金额（或区间金额） + 本年累计金额"""
+    return _table_to_xlsx(cashflow_month_table(db, from_period, to_period), "现金流量表")
 
-    r = 2
+
+def cashflow_month_table(db, from_period: str, to_period: str,
+                         label: str = None) -> dict:
+    """现金流量表 4 栏：项目 | 行次 | 本月金额 | 本年累计金额
+
+    - 第 3 栏：本月口径（from=to=当月）填“本月金额”，区间口径填“区间金额”；
+    - 第 4 栏：年初至 to_period 的累计数。
+    """
+    if label is None:
+        label = "本月金额" if from_period == to_period else "区间金额"
+    cur = _cashflow_values(db, from_period, to_period)
+    ytd = _cashflow_values(db, f"{to_period[:4]}-01", to_period)
+    rows = []
     for line_no, (name, spec) in enumerate(CASHFLOW_ROWS, 1):
         is_head = spec is None
         is_net = spec is not None and spec[0] in ("net", "cash")
-        _put(ws, r, 1, name, bold=is_head or is_net)
-        _put(ws, r, 2, line_no, center=True)
-        _put(ws, r, 3, "" if is_head else month_vals[name], bold=is_net, money=not is_head)
-        _put(ws, r, 4, "" if is_head else ytd_vals[name], bold=is_net, money=not is_head)
-        r += 1
-    return _finish(wb, "现金流量表", [52, 8, 18, 18])
+        rows.append({
+            "name": name, "line_no": line_no,
+            "cells": [None, None] if is_head else [cur[name], ytd[name]],
+            "type": "head" if is_head else ("calc" if is_net else "line"),
+            "bold": is_head or is_net,
+        })
+    # 与账面现金核对（期末现金余额为「本年累计」列的期末数）
+    cash_ids = []
+    for c in L.CASH_CODES:
+        cash_ids.extend(L.account_ids_for(db, c, rollup=True))
+    book_end = L.signed_balance(db, cash_ids, to_period=to_period)
+    end = ytd[CASHFLOW_ROWS[-1][0]]
+    return {"title": "现金流量表", "from_period": from_period, "to_period": to_period,
+            "columns": ["项目", "行次", label, "本年累计金额"], "rows": rows,
+            "book_ending_cash": book_end, "difference": L.r2(end - book_end),
+            "balanced": abs(end - book_end) < 0.01}
+
+
+def cashflow_quarter_table(db, period: str) -> dict:
+    """现金流量表季报：项目 | 行次 | 本年累计 | 四个季度列
+
+    - 本年累计：年初至所选月份；
+    - 各季度列：已过完的季度取整季、当前季度取季初至所选月份（期初现金余额取该区间的期初）；
+    - 所选月份所在季度为 n，n+1 及以后的季度留空（None）。
+    """
+    year = period[:4]
+    q_cur = quarter_no(period)
+    cols = [("本年累计", f"{year}-01", period)] + _quarter_spans(year, period)
+    data = {label: (_cashflow_values(db, f, t) if f else None) for label, f, t in cols}
+
+    rows = []
+    for line_no, (name, spec) in enumerate(CASHFLOW_ROWS, 1):
+        is_head = spec is None
+        is_net = spec is not None and spec[0] in ("net", "cash")
+        cells = []
+        for label, _f, _t in cols:
+            cells.append(None if is_head or data[label] is None else data[label][name])
+        rows.append({
+            "name": name, "line_no": line_no, "cells": cells,
+            "type": "head" if is_head else ("calc" if is_net else "line"),
+            "bold": is_head or is_net,
+        })
+    return {"title": "现金流量表", "period": period, "year": year,
+            "current_quarter": q_cur, "columns": ["项目", "行次"] + [c[0] for c in cols],
+            "rows": rows}
+
+
+def export_cashflow_quarter(db, period: str) -> io.BytesIO:
+    """现金流量表季报（7 栏）"""
+    return _table_to_xlsx(cashflow_quarter_table(db, period), "现金流量表")
 
 
 # ---------------- 资产负债表（双栏表样） ----------------

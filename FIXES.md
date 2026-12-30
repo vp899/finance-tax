@@ -1,5 +1,66 @@
 # 本次修复说明（2026-10-03）
 
+## V27：现金流量表补「行次/本月/本年累计」四栏，季报统一为七栏（2026-12-30）
+
+**现象**：报表表样栏次不够用——屏幕上的【现金流量表】只有「项目 | 金额」两栏，
+拿到税局表样上没法逐行填；【利润表季报】只有「本季金额 | 本年累计」两栏，缺行次、
+缺四个季度列；【现金流量表季报】没有自己的表样，复用了现金流量表的单栏。
+
+**要求**：
+1. 现金流量表：**项目 | 行次 | 本月金额 | 本年累计金额**（4 栏）；
+2. 利润表季报、现金流量表季报：**项目 | 行次 | 本年累计 | 第一季度 | 第二季度 |
+   第三季度 | 第四季度**（7 栏）；所选月份在 n 季度时，n+1 季度起各栏留空。
+
+### 1. 实现（`backend/app/services/report_excel.py`）
+
+把「表样数据」和「写 Excel」拆开，屏幕与导出用同一套口径，避免两边各算一套：
+
+1. 新增 `income_quarter_table(db, period)` / `cashflow_month_table(db, from, to)` /
+   `cashflow_quarter_table(db, period)`，返回
+   `{title, columns, rows:[{name, line_no, cells:[...], type, bold}], current_quarter}`；
+2. `rows` 的顺序即**行次**（利润表 1–32、现金流量表 1–25，含区段标题行），
+   栏名固定为表样栏名，屏幕直接按 `columns` 渲染，不再各写一份表头；
+3. 季度列口径：已过完的季度取整季，**当前季度取季初至所选月份**（与 V26 的
+   「本季金额」一致，季中月份不会把后面月份算进来）；`n+1` 及以后的季度列给 `None`
+   （屏幕显示“—”，Excel 留空格），不再填 0；
+4. 导出复用同一份数据：`export_income_standard` / `export_cashflow_standard` /
+   `export_cashflow_quarter` 都由 `_table_to_xlsx()` 落盘，栏次与屏幕逐栏一致；
+5. 现金流量表第 3 栏随口径变名字：按月=“本月金额”，按区间=“区间金额”，
+   按年度=“本年金额”；第 4 栏恒为「本年累计金额」。
+
+### 2. 接口（`backend/app/routers/reports.py`）
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/reports/income-quarter?period=YYYY-MM` | 利润表季报 7 栏 |
+| `GET /api/reports/cashflow-table?period=` / `?from_period=&to_period=` / `?year=` | 现金流量表 4 栏（带 `balanced` / `book_ending_cash` 与账面现金核对） |
+| `GET /api/reports/cashflow-quarter?period=YYYY-MM` | 现金流量表季报 7 栏 |
+| `GET /api/reports/export/income-quarter?period=` | 导出 7 栏利润表 |
+| `GET /api/reports/export/cashflow-quarter?period=` | 导出 7 栏现金流量表 |
+
+`/api/reports/income`、`/api/reports/cashflow` 的返回结构保持不变（原有调用方与
+495 项回归用例不受影响），导出 `/export/income`、`/export/cashflow` 改为同一套表样。
+
+### 3. 前端（`frontend/app/reports/page.js`）
+
+- 新增通用表样组件 `StdTable`：按 `columns`/`rows` 渲染「项目 | 行次 | 各金额栏」，
+  `None` 显示为浅灰“—”，区段标题行不填数；
+- 【现金流量表】改 4 栏、【利润表季报】【现金流量表季报】改 7 栏，导出链接走新接口；
+- 季报页头提示「当前第 n 季度，第 n+1 季度起留空」，避免用户以为是漏数。
+
+### 4. 回归测试（全部重跑，全绿）
+
+- 新增 `backend/tests/test_20_report_layout.py`（26 项，独立账套 lay / 2071 年）：
+  四栏/七栏表头、本月与本年累计、行次连续、季度列裁剪、`n+1` 留空、
+  季中月份季度列 = 季初至本月、全年四季度都有数、现金流量表季报按季初取期初现金、
+  导出 Excel 表头与数值、导出现金流量表与账面现金勾稽。
+- `backend/tests/e2e_test.py` 新增第 19 章「报表表样栏次」（17 项断言，复用季报账套 / 2062 年）。
+- `frontend/__tests__/report_layout.test.js` 新增 5 项：7 栏表头、行次显示、
+  空季度显示“—”、4 栏表头、现金流量表季报。
+- 同步更新 `test_19_quarter_report.py` 的导出断言（表样已含行次、后续季度留空而非 0）。
+- 全量回归：后端 pytest **521 passed**（原 495 + 新增 26）、e2e **154 项通过**
+  （原 137 + 新增 17）、前端 jest **139 passed**（原 134 + 新增 5）、`npx next build` 通过。
+
 ## V26：利润表季报计算有误（本季只有季末一个月、本年累计从季初起算）（2026-12-29）
 
 **现象**：打开【财务报表】→【利润表季报】，选 6 月（二季度）时：

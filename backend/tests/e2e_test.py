@@ -527,6 +527,52 @@ nmap = {r["name"].strip(): r for r in inm["rows"]}
 eq("季度中间月份本季 = 4–5 月 9000", nmap["一、营业收入"]["current"], 9000.0)
 eq("季度中间月份累计 = 1–5 月 15000", nmap["一、营业收入"]["ytd"], 15000.0)
 
+print("== 19. 报表表样栏次（现金流量表 4 栏 / 季报 7 栏） ==")
+# 现金流量表要有「项目 / 行次 / 本月金额 / 本年累计金额」四栏；
+# 利润表季报、现金流量表季报要有「项目 / 行次 / 本年累计 / 四个季度」七栏，
+# 且当前季度之后的季度列留空。
+st, cf4 = api("GET", f"/api/reports/cashflow-table?period=2062-06&{BQ}")
+eq("现金流量表四栏表头", cf4["columns"],
+   ["项目", "行次", "本月金额", "本年累计金额"])
+_cf4 = {r["name"].strip(): r for r in cf4["rows"]}
+eq("现金流量表本月金额 = 6 月 6000", _cf4["销售产成品、商品、提供劳务收到的现金"]["cells"][0], 6000.0)
+eq("现金流量表本年累计金额 = 1–6 月 21000", _cf4["销售产成品、商品、提供劳务收到的现金"]["cells"][1], 21000.0)
+eq("现金流量表每行都有行次且连续", [r["line_no"] for r in cf4["rows"]],
+   list(range(1, len(cf4["rows"]) + 1)))
+eq("现金流量表期末现金 = 账面现金 321000",
+   (_cf4["五、期末现金余额"]["cells"][1], cf4["book_ending_cash"], cf4["balanced"]),
+   (321000.0, 321000.0, True))
+st, iq7 = api("GET", f"/api/reports/income-quarter?period=2062-06&{BQ}")
+eq("利润表季报七栏表头", iq7["columns"],
+   ["项目", "行次", "本年累计", "第一季度", "第二季度", "第三季度", "第四季度"])
+_iq7 = {r["name"].strip(): r for r in iq7["rows"]}
+eq("利润表季报本年累计 21000 / 一季度 6000 / 二季度 15000",
+   (_iq7["一、营业收入"]["cells"][0], _iq7["一、营业收入"]["cells"][1],
+    _iq7["一、营业收入"]["cells"][2]), (21000.0, 6000.0, 15000.0))
+eq("利润表季报行次为 1（营业收入）", _iq7["一、营业收入"]["line_no"], 1)
+eq("利润表季报当前季度的下一季度留空",
+   [_iq7["一、营业收入"]["cells"][3], _iq7["一、营业收入"]["cells"][4]], [None, None])
+st, cq7 = api("GET", f"/api/reports/cashflow-quarter?period=2062-06&{BQ}")
+eq("现金流量表季报七栏表头", cq7["columns"], iq7["columns"])
+_cq7 = {r["name"].strip(): r for r in cq7["rows"]}
+eq("现金流量表季报一季度 6000 / 二季度 15000",
+   (_cq7["销售产成品、商品、提供劳务收到的现金"]["cells"][1],
+    _cq7["销售产成品、商品、提供劳务收到的现金"]["cells"][2]), (6000.0, 15000.0))
+eq("现金流量表季报三季度留空", _cq7["销售产成品、商品、提供劳务收到的现金"]["cells"][3], None)
+st, rawcf = api("GET", f"/api/reports/export/cashflow?period=2062-06&{BQ}", raw=True)
+_ws = load_workbook(io.BytesIO(rawcf)).active
+eq("导出现金流量表四栏表头", [c.value for c in _ws[1]],
+   ["项目", "行次", "本月金额", "本年累计金额"])
+st, rawcq = api("GET", f"/api/reports/export/cashflow-quarter?period=2062-06&{BQ}", raw=True)
+_ws = load_workbook(io.BytesIO(rawcq)).active
+eq("导出现金流量表季报七栏表头", [c.value for c in _ws[1]], iq7["columns"])
+st, rawiq = api("GET", f"/api/reports/export/income-quarter?period=2062-06&{BQ}", raw=True)
+_ws = load_workbook(io.BytesIO(rawiq)).active
+eq("导出利润表季报七栏表头", [c.value for c in _ws[1]], iq7["columns"])
+_row = next(r for r in _ws.iter_rows(min_row=2, values_only=True) if r[0] == "一、营业收入")
+eq("导出利润表季报行次与季度值", (_row[1], _row[2], _row[3]), (1, 21000.0, 6000.0))
+eq("导出利润表季报空季度", (_row[5] in (None, ""), _row[6] in (None, "")), (True, True))
+
 print("\n" + "=" * 50)
 print(f"通过 {PASS} 项，失败 {FAIL} 项")
 if failures:
