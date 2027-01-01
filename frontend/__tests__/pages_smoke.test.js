@@ -41,7 +41,8 @@ describe("账簿查询页面", () => {
     await waitFor(() => expect(screen.getByText(/银行存款/)).toBeInTheDocument());
     // 切换到按年度
     fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "year" } });
-    expect(screen.getByDisplayValue("2026")).toBeInTheDocument();
+    // 默认年度取当前年份（不能写死，否则跨年就跑红）
+    expect(screen.getByDisplayValue(String(new Date().getFullYear()))).toBeInTheDocument();
   });
 
   test("试算平衡表标签页", async () => {

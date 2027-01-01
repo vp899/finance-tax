@@ -870,11 +870,11 @@ def cashflow_row_of(code: str, meta: dict, inflow: float, outflow: float) -> str
     return CASHFLOW_SECTIONS[0]["other"]
 
 
-def _cashflow_code_of(db: Session, contra: list, acc_map: dict, entry) -> str:
-    """未标现金流量项目的现金分录：按金额最大的对方科目对照，否则按方向兑底
+def _cashflow_code_of(db: Session, contra: list, acc_map: dict, side: str) -> str:
+    """无法按对方科目确定项目时的方向兑底：收现 103（收到其他经营活动现金）、付现 204
 
-    与凭证录入的自动对照（vouchers.auto_cashflow）同口径，保证导入的历史凭证
-    在现金流量表里与其它平台分类一致。
+    收付方向按分录所在借贷方向判断，不看金额正负：红字（负数）退回的付款仍属付款方
+    向，只是金额为负，仍在“支付”类项目里冲减。
     """
     from .vouchers import find_cashflow_code
     for ce in contra:
@@ -884,8 +884,71 @@ def _cashflow_code_of(db: Session, contra: list, acc_map: dict, entry) -> str:
         code = find_cashflow_code(db, acc)
         if code:
             return code
-    net = r2((entry.debit or 0) - (entry.credit or 0))
-    return "204" if net < 0 else "103"
+    return "204" if side == "C" else "103"
+
+
+def _is_vat_account(acc) -> bool:
+    """应交增值税类科目（价外税）：金额随同货物/服务的收付一起归类"""
+    if acc is None or not (acc.code or "").startswith("2221"):
+        return False
+    name = acc.name or ""
+    return "增值税" in name or acc.code in ("2221", "222101")
+
+
+def _cashflow_portions(db: Session, contra: list, total: float, side: str,
+                       acc_map: dict, code_cache: dict = None) -> list:
+    """把一笔现金分录的金额按对方科目拆开：[(现金流量项目, 金额), ...]
+
+    直接法的口径是「这笔现金收付对应哪个对方科目，就归哪个现金流量项目」。同一笔银行
+    付款经常同时冲减多个性质不同的对方科目（例如单位社保 202 与个人社保代扣 204、
+    社保与公积金、费用与代垫款），必须按各对方科目的金额比例拆分；整笔归到“金额最大
+    的那个对方科目”会把不同项目串在一起（V28 修的就是这个）。
+
+    - side="D"：现金借方（收现），由净贷方的对方科目提供；side="C" 反之；
+    - 金额可为负（红字冲销/退回），按符号分组分摊，保证拆出的份额与现金金额同号、
+      合计恰好等于该笔现金金额（尾数落在最后一个对方科目上）；
+    - 应交增值税是价外税，随销售的「销售商品收到的现金」/采购的「购买商品支付的现金」
+      按含税额列示，不单列为“支付的税费”（只有单独缴税时才归 203）；
+    - 对方科目没有对照项目时按方向兑底（103/204），保证不漏项。
+    """
+    from .vouchers import find_cashflow_code
+    sign = 1.0 if total > 0 else -1.0
+    pool = []
+    for e in contra:
+        net = r2((e.credit or 0) - (e.debit or 0))          # 对方科目净贷方
+        supply = net if side == "D" else r2(-net)           # 该科目能为现金借方/贷方提供多少
+        if r2(supply * sign) > 0:
+            pool.append((e, supply))
+
+    def _code(e):
+        acc = acc_map.get(e.account_id)
+        if acc is None:
+            return None
+        if code_cache is not None and acc.id in code_cache:
+            return code_cache[acc.id]
+        code = find_cashflow_code(db, acc)
+        if code_cache is not None:
+            code_cache[acc.id] = code
+        return code
+
+    if len(pool) > 1:
+        vat_ids = {id(e) for e, _s in pool if _is_vat_account(acc_map.get(e.account_id))}
+        if vat_ids and any((_code(e) or "") in ("101", "201")
+                           for e, _s in pool if id(e) not in vat_ids):
+            pool = [(e, s) for e, s in pool if id(e) not in vat_ids]
+
+    pool.sort(key=lambda t: (-abs(t[1]), (acc_map.get(t[0].account_id).code
+                                          if acc_map.get(t[0].account_id) else "")))
+    base = r2(sum(s for _e, s in pool))
+    if not pool or base == 0:
+        return [(_cashflow_code_of(db, contra, acc_map, side), r2(total))]
+    out, used = [], 0.0
+    for i, (e, supply) in enumerate(pool):
+        part = r2(total - used) if i == len(pool) - 1 else r2(total * supply / base)
+        used = r2(used + part)
+        code = _code(e)
+        out.append((code or ("204" if side == "C" else "103"), part))
+    return out
 
 
 def cashflow_amounts(db: Session, from_period: str, to_period: str):
@@ -893,8 +956,11 @@ def cashflow_amounts(db: Session, from_period: str, to_period: str):
 
     - 只统计现金类科目（1001/1002/1012 及下级）上的分录；整张凭证都是现金科目的
       内部划转（提现/存现/转户）不产生现金流量，直接跳过（否则流入流出虚增）。
-    - 未标现金流量项目的分录按对方科目对照表自动归类，无法确定时按方向兑底，
-      保证每笔现金流动都被归类、不遗漏（否则表内合计对不上账面现金）。
+    - 一笔现金分录的金额始终按对方科目拆分后归类（见 _cashflow_portions），不再按
+      「凭证上金额最大的那个对方科目」整笔归类：这样一张凭证里混合了工资/社保/公积金/
+      代扣个税等多个项目时，各项目金额才是对的。
+    - 无法确定对方科目项目时按方向兑底，保证每笔现金流动都被归类、不遗漏
+      （否则表内合计对不上账面现金）。
     """
     cash_ids = _cash_ids(db)
     if not cash_ids:
@@ -913,6 +979,7 @@ def cashflow_amounts(db: Session, from_period: str, to_period: str):
     for e in db.query(VoucherEntry).filter(VoucherEntry.voucher_id.in_(vids)).all():
         by_voucher.setdefault(e.voucher_id, []).append(e)
     acc_map = {a.id: a for a in db.query(Account).all()}
+    code_cache = {}
     result = {}
     for es in by_voucher.values():
         cash_es = [e for e in es if e.account_id in cash_set]
@@ -921,11 +988,16 @@ def cashflow_amounts(db: Session, from_period: str, to_period: str):
         contra = [e for e in es if e.account_id not in cash_set]
         if not contra:
             continue  # 现金内部划转，不产生现金流量
-        contra.sort(key=lambda e: -abs(r2((e.debit or 0) - (e.credit or 0))))
-        for e in cash_es:
-            code = (e.cashflow_code or "").strip() or _cashflow_code_of(db, contra, acc_map, e)
-            inflow, outflow = result.get(code, (0.0, 0.0))
-            result[code] = (r2(inflow + (e.debit or 0)), r2(outflow + (e.credit or 0)))
+        for side in ("D", "C"):
+            total = r2(sum((e.debit if side == "D" else e.credit) or 0 for e in cash_es))
+            if total == 0:
+                continue
+            for code, part in _cashflow_portions(db, contra, total, side, acc_map, code_cache):
+                inflow, outflow = result.get(code, (0.0, 0.0))
+                if side == "D":
+                    result[code] = (r2(inflow + part), outflow)
+                else:
+                    result[code] = (inflow, r2(outflow + part))
     return result
 
 

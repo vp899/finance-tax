@@ -573,6 +573,86 @@ _row = next(r for r in _ws.iter_rows(min_row=2, values_only=True) if r[0] == "�
 eq("导出利润表季报行次与季度值", (_row[1], _row[2], _row[3]), (1, 21000.0, 6000.0))
 eq("导出利润表季报空季度", (_row[5] in (None, ""), _row[6] in (None, "")), (True, True))
 
+print("== 20. 现金流量表按对方科目拆分（本年累计 / 季报各季度） ==")
+# 曾按「凭证上金额最大的那个对方科目」整笔归类：工资(202)与其他应付款(204)、
+# 社保单位(202)与个人代扣(204)混在一张付款凭证里就互相串账；两个对方科目金额相等时
+# 结果还取决于分录顺序。修复后按对方科目比例拆分，各自归入自己的现金流量项目。
+BC = "book_id=e2e_cfx"
+st, _ = api("DELETE", "/api/booksets/e2e_cfx")
+st, bkc = api("POST", "/api/booksets", {"id": "e2e_cfx", "name": "现金流量拆分",
+                                        "opening_year": "2063"})
+check("建账套（现金流量拆分）", st == 200, f"st={st} {bkc}")
+st, accc = api("GET", f"/api/accounts?{BC}")
+cid = {a["code"]: a["id"] for a in accc}
+st, _ = api("PUT", f"/api/accounts/openings/save?{BC}", {"year": "2063", "rows": [
+    {"account_id": cid["1002"], "debit": 200000},
+    {"account_id": cid["3001"], "credit": 200000}]})
+eq("拆分账套期初", st, 200)
+
+
+def _v(date, lines):
+    return api("POST", f"/api/vouchers?{BC}", {
+        "date": date, "vtype": "记",
+        "entries": [{"account_id": cid[c], "summary": s, "debit": d, "credit": cr}
+                    for c, s, d, cr in lines]})
+
+
+eq("工资与其他应付款混付（202/204 · 先把 221101 放前面）",
+   _v("2063-01-10", [("221101", "发工资", 6000, 0),
+                     ("2241", "还往来款", 4000, 0),
+                     ("1002", "付款", 0, 10000)])[0], 200)
+eq("相等金额混付（204 · 先把 2241 放前面）",
+   _v("2063-01-12", [("2241", "社保个人部分", 2500, 0),
+                     ("221103", "社保单位部分", 2500, 0),
+                     ("1002", "付款", 0, 5000)])[0], 200)
+eq("红字冲销混付",
+   _v("2063-01-20", [("221101", "红冲多发工资", -1000, 0),
+                     ("2241", "红冲往来款", -500, 0),
+                     ("1002", "红冲付款", 0, -1500)])[0], 200)
+eq("含税销售收现（销项税随销售归类）",
+   _v("2063-02-10", [("1002", "销售收现", 10300, 0),
+                     ("5001", "销售", 0, 10000),
+                     ("222101", "销项税额", 0, 300)])[0], 200)
+eq("单独缴纳增值税（进 203）",
+   _v("2063-02-20", [("222101", "缴税", 300, 0),
+                     ("1002", "缴税", 0, 300)])[0], 200)
+st, cfs = api("GET", f"/api/reports/cashflow?from_period=2063-01&to_period=2063-02&{BC}")
+csm = {r["name"]: r["amount"] for r in cfs["rows"]}
+eq("职工薪酬 = 6000-1000+2500 = 7500（不再被其他应付款挤掉）",
+   csm["支付给职工以及为职工支付的现金"], 7500.0)
+eq("支付其他 = 4000+2500-500 = 6000",
+   csm["支付其他与经营活动有关的现金"], 6000.0)
+eq("销售收现按含税额 10300", csm["销售商品、提供劳务收到的现金"], 10300.0)
+eq("支付的税费只含单独缴纳的 300", csm["支付的各项税费"], 300.0)
+eq("经营活动净额 = 10300-7500-6000-300", csm["经营活动产生的现金流量净额"], -3500.0)
+eq("期末现金与账面一致", (cfs["balanced"], cfs["book_ending_cash"]), (True, 196500.0))
+st, cft = api("GET", f"/api/reports/cashflow-table?period=2063-02&{BC}")
+_tree = {r["name"].strip(): r for r in cft["rows"]}
+eq("四栏表 本年累计 · 支付的职工薪酬 7500",
+   _tree["支付的职工薪酬"]["cells"][1], 7500.0)
+eq("四栏表 本年累计 · 支付其他 6000",
+   _tree["支付其他与经营活动有关的现金"]["cells"][1], 6000.0)
+eq("四栏表 本月（2 月）· 支付的职工薪酬 0",
+   _tree["支付的职工薪酬"]["cells"][0], 0.0)
+st, cfq = api("GET", f"/api/reports/cashflow-quarter?period=2063-02&{BC}")
+_q = {r["name"].strip(): r for r in cfq["rows"]}
+eq("季报 一季度列 · 职工薪酬 7500 / 支付其他 6000",
+   (_q["支付的职工薪酬"]["cells"][1], _q["支付其他与经营活动有关的现金"]["cells"][1]),
+   (7500.0, 6000.0))
+eq("季报 二季度列留空（所选期间在 1 季度）",
+   _q["支付的职工薪酬"]["cells"][2], None)
+eq("季报 本年累计 = 一季度合计",
+   round(_q["支付其他与经营活动有关的现金"]["cells"][0]
+         - _q["支付其他与经营活动有关的现金"]["cells"][1], 2), 0.0)
+st, _ = api("POST", f"/api/settings/cashflow-map?{BC}",
+            {"account_id": cid["2241"], "cashflow_code": "202"})
+eq("改对照表：2241 → 202", st, 200)
+st, cfs2 = api("GET", f"/api/reports/cashflow?from_period=2063-01&to_period=2063-02&{BC}")
+csm2 = {r["name"]: r["amount"] for r in cfs2["rows"]}
+eq("改对照表后报表即时重算（薪酬 13500 / 其他 0）",
+   (csm2["支付给职工以及为职工支付的现金"], csm2["支付其他与经营活动有关的现金"]),
+   (13500.0, 0.0))
+
 print("\n" + "=" * 50)
 print(f"通过 {PASS} 项，失败 {FAIL} 项")
 if failures:

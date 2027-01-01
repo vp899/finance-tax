@@ -120,14 +120,19 @@ def account_map_by_code(db: Session, code: str):
 
 
 def auto_cashflow(db: Session, entries_data: list, account_map: dict):
-    """为现金科目的分录自动补现金流量项目（按金额最大的对方科目对照）"""
+    """为现金科目的分录自动补现金流量项目（按金额最大的对方科目对照，仅作录入提示）
+
+    注：报表口径不依赖这里的单值——现金流量表会把一笔现金分录按对方科目拆开分别
+    归类（ledger.cashflow_amounts）；这里给出的项目是“主对方科目”的建议值，对方科目
+    金额相同时按科目编码排序取定，避免同一张凭证早录晚录得到不同结果。
+    """
     contra = []  # (amount, account)
     for e in entries_data:
         acc = account_map.get(e.get("account_id"))
         if acc and not is_cash_account(acc):
             amt = abs(L.r2(e.get("debit", 0)) - L.r2(e.get("credit", 0)))
             contra.append((amt, acc))
-    contra.sort(key=lambda t: -t[0])
+    contra.sort(key=lambda t: (-t[0], t[1].code))
     for e in entries_data:
         acc = account_map.get(e.get("account_id"))
         if acc and is_cash_account(acc) and not e.get("cashflow_code"):
@@ -136,7 +141,8 @@ def auto_cashflow(db: Session, entries_data: list, account_map: dict):
                 code = find_cashflow_code(db, cacc)
                 if code:
                     break
-            e["cashflow_code"] = code or ("204" if e.get("credit", 0) > 0 else "103")
+            # 收付方向按分录所在借贷方向判断（红字退回仍是付款，不能因为金额为负归到收现）
+            e["cashflow_code"] = code or ("204" if L.r2(e.get("credit", 0)) != 0 else "103")
     return entries_data
 
 
